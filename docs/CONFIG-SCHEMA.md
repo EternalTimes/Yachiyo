@@ -18,8 +18,8 @@
 | --- | --- | --- | --- | --- |
 | `schema_version` | `u32` | 是 | — | 当前仅支持 `1` |
 | `listeners` | object | 否 | `mixed: 127.0.0.1:18484`, `allow_lan: false` | 监听端点配置 |
-| `timeouts` | object | 否 | `10 / 10 / 300 / 5` 秒 | 超时配置 |
-| `limits` | object | 否 | `max_connections: 1024` | 资源与并发限制 |
+| `timeouts` | object | 否 | `10 / 10 / 300 / 60 / 5` 秒 | 超时配置 |
+| `limits` | object | 否 | `max_connections: 1024`, `max_udp_sessions: 1024` | 资源与并发限制 |
 | `logging` | object | 否 | `level: "info"` | 日志级别配置 |
 | `outbounds` | `Map<string, object>` | 否 | `{}` | 命名出站节点定义（键为策略名） |
 | `rules` | `Vec<string>` | 是 | — | 顺序规则列表，末尾必须为 `MATCH,<POLICY>` |
@@ -40,12 +40,14 @@
 所有超时值必须大于 `0` 秒：
 - `handshake_secs`（默认 `10`）：入站协议握手超时。
 - `connect_secs`（默认 `10`）：出站拨号超时。
-- `idle_secs`（默认 `300`）：双向转发空闲超时。
+- `idle_secs`（默认 `300`）：TCP 双向转发空闲超时。
+- `udp_idle_secs`（默认 `60`）：SOCKS5 `UDP ASSOCIATE` 会话空闲超时。
 - `drain_secs`（默认 `5`）：收到 SIGINT / SIGTERM 后的最大连接排空时间。
 
 ### `limits`
 
 - `max_connections`（默认 `1024`，必须 `> 0`）：最大并发连接数上限。
+- `max_udp_sessions`（默认 `1024`，必须 `> 0`）：最大并发上游 UDP 中继会话数上限。
 
 ### `logging`
 
@@ -112,8 +114,8 @@
 ### 配置快照重载（`SIGHUP`，M2）
 
 使用 `--config` 启动时，向进程发送 `SIGHUP` 会触发原子快照重载：
-- 可热重载字段：`timeouts.handshake_secs`、`timeouts.connect_secs`、`timeouts.idle_secs`、`outbounds`、`rules`。重载成功后新连接立即使用新快照（`config_generation` 递增），已建立连接继续使用其接入时捕获的旧快照完成。
-- 需重启字段：`listeners`（监听地址）与 `limits.max_connections`。若这些字段发生变化或新配置解析/语义校验失败，本次重载会被拒绝并记录错误日志，**当前运行中的快照保持不变**。`logging.level` 变更同样需要重启才能生效，重载时会记录告警并保留当前日志级别。
+- 可热重载字段：`timeouts.handshake_secs`、`timeouts.connect_secs`、`timeouts.idle_secs`、`timeouts.udp_idle_secs`、`outbounds`、`rules`。重载成功后新连接/新 UDP 会话立即使用新快照（`config_generation` 递增），已建立连接继续使用其接入时捕获的旧快照完成。
+- 需重启字段：`listeners`（监听地址）、`limits.max_connections` 与 `limits.max_udp_sessions`。若这些字段发生变化或新配置解析/语义校验失败，本次重载会被拒绝并记录错误日志，**当前运行中的快照保持不变**。`logging.level` 变更同样需要重启才能生效，重载时会记录告警并保留当前日志级别。
 
 ### 状态查询与诊断 IPC（M2.1）
 

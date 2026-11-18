@@ -90,7 +90,7 @@ async fn test_socks5_unsupported_cmd_bind() {
 }
 
 #[tokio::test]
-async fn test_socks5_unsupported_cmd_udp() {
+async fn test_socks5_cmd_udp_associate_returns_bound_endpoint() {
     let proxy_addr = ProxyProcess::get_available_addr();
     let proxy = match ProxyProcess::start_or_skip(ProxyConfig {
         mixed_addr: Some(proxy_addr),
@@ -115,14 +115,16 @@ async fn test_socks5_unsupported_cmd_udp() {
         socks5_constants::CMD_UDP_ASSOCIATE,
         0x00,
         socks5_constants::ATYP_IPV4,
-        &[127, 0, 0, 1],
-        8080,
+        &[0, 0, 0, 0],
+        0,
     )
     .await
     .unwrap();
 
-    assert_eq!(reply.rep, socks5_constants::REP_COMMAND_NOT_SUPPORTED); // 0x07
+    assert_eq!(reply.rep, socks5_constants::REP_SUCCESS); // 0x00
+    assert_ne!(reply.bnd_port, 0);
 
+    drop(stream);
     drop(proxy);
 }
 

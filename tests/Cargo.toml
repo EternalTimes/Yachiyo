@@ -48,6 +48,10 @@ path = "tier8_outbound_groups.rs"
 name = "tier9_trojan_and_ipc"
 path = "tier9_trojan_and_ipc.rs"
 
+[[test]]
+name = "tier10_udp_proxy"
+path = "tier10_udp_proxy.rs"
+
 [dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "process", "macros"] }
 libc = { version = "0.2", optional = false }

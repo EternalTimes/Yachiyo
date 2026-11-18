@@ -10,7 +10,7 @@
 
 use std::fmt;
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use yachiyo_core::{AddressParseError, TargetAddr, TargetHost};
@@ -27,11 +27,25 @@ pub const METHOD_NO_ACCEPTABLE: u8 = 0xFF;
 /// SOCKS5 command: CONNECT.
 pub const CMD_CONNECT: u8 = 0x01;
 
-/// SOCKS5 command: BIND (unsupported in M1).
+/// SOCKS5 command: BIND (unsupported).
 pub const CMD_BIND: u8 = 0x02;
 
-/// SOCKS5 command: UDP ASSOCIATE (unsupported in M1).
+/// SOCKS5 command: UDP ASSOCIATE.
 pub const CMD_UDP_ASSOCIATE: u8 = 0x03;
+
+/// Parsed SOCKS5 request command type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Socks5Command {
+    Connect,
+    UdpAssociate,
+}
+
+/// Parsed SOCKS5 request containing command type and target/client address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Socks5Request {
+    pub command: Socks5Command,
+    pub target: TargetAddr,
+}
 
 /// SOCKS5 address type: IPv4 address.
 pub const ATYP_IPV4: u8 = 0x01;
@@ -167,6 +181,31 @@ pub async fn write_reply<S: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Write a SOCKS5 success reply carrying an explicit `BND.ADDR:BND.PORT` (used for `UDP ASSOCIATE`).
+pub async fn send_udp_associate_reply<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    bind_addr: SocketAddr,
+) -> Result<(), std::io::Error> {
+    let mut reply = Vec::with_capacity(22);
+    reply.push(SOCKS_VERSION);
+    reply.push(RepCode::Success.as_u8());
+    reply.push(RSV_RESERVED);
+    match bind_addr.ip() {
+        IpAddr::V4(v4) => {
+            reply.push(ATYP_IPV4);
+            reply.extend_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            reply.push(ATYP_IPV6);
+            reply.extend_from_slice(&v6.octets());
+        }
+    }
+    reply.extend_from_slice(&bind_addr.port().to_be_bytes());
+    stream.write_all(&reply).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
 /// Write a SOCKS5 reply corresponding to an `std::io::Error` and flush.
 pub async fn write_reply_for_io_error<S: AsyncWrite + Unpin>(
     stream: &mut S,
@@ -224,41 +263,10 @@ pub async fn negotiate_auth<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-/// Parse SOCKS5 CONNECT request from client after authentication negotiation.
-///
-/// Reads the request header `[VER, CMD, RSV, ATYP]`:
-/// - Checks `VER == 0x05`
-/// - Checks `CMD == 0x01` (CONNECT). If CMD != 1, writes `REP 0x07` (Command not supported) and returns error.
-/// - Checks `RSV == 0x00`. If RSV != 0, writes `REP 0x01` (General failure) and returns error.
-/// - Parses destination address according to ATYP:
-///   - `0x01` IPv4: reads 4 octets
-///   - `0x03` Domain: reads 1 length octet L, then L ASCII octets
-///   - `0x04` IPv6: reads 16 octets
-///   - Other: writes `REP 0x08` (Address type not supported) and returns error.
-/// - Parses destination port: big-endian 16-bit integer `u16`.
-/// - Returns constructed `TargetAddr`.
-pub async fn parse_connect_request<S: AsyncRead + AsyncWrite + Unpin>(
+async fn parse_request_target<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
+    atyp: u8,
 ) -> Result<TargetAddr, Socks5Error> {
-    let mut header = [0u8; 4];
-    stream.read_exact(&mut header).await?;
-
-    let [ver, cmd, rsv, atyp] = header;
-
-    if ver != SOCKS_VERSION {
-        return Err(Socks5Error::InvalidVersion(ver));
-    }
-
-    if cmd != CMD_CONNECT {
-        let _ = write_reply(stream, RepCode::CommandNotSupported).await;
-        return Err(Socks5Error::UnsupportedCommand(cmd));
-    }
-
-    if rsv != RSV_RESERVED {
-        let _ = write_reply(stream, RepCode::GeneralFailure).await;
-        return Err(Socks5Error::InvalidReserved(rsv));
-    }
-
     let host = match atyp {
         ATYP_IPV4 => {
             let mut octets = [0u8; 4];
@@ -306,6 +314,92 @@ pub async fn parse_connect_request<S: AsyncRead + AsyncWrite + Unpin>(
     let port = u16::from_be_bytes(port_buf);
 
     Ok(TargetAddr::new(host, port))
+}
+
+/// Parse SOCKS5 `CONNECT` (`0x01`) or `UDP ASSOCIATE` (`0x03`) request after auth negotiation.
+pub async fn parse_request<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Result<Socks5Request, Socks5Error> {
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header).await?;
+
+    let [ver, cmd, rsv, atyp] = header;
+
+    if ver != SOCKS_VERSION {
+        return Err(Socks5Error::InvalidVersion(ver));
+    }
+
+    let command = match cmd {
+        CMD_CONNECT => Socks5Command::Connect,
+        CMD_UDP_ASSOCIATE => Socks5Command::UdpAssociate,
+        other => {
+            let _ = write_reply(stream, RepCode::CommandNotSupported).await;
+            return Err(Socks5Error::UnsupportedCommand(other));
+        }
+    };
+
+    if rsv != RSV_RESERVED {
+        let _ = write_reply(stream, RepCode::GeneralFailure).await;
+        return Err(Socks5Error::InvalidReserved(rsv));
+    }
+
+    let target = parse_request_target(stream, atyp).await?;
+    Ok(Socks5Request { command, target })
+}
+
+/// Parse SOCKS5 CONNECT request from client after authentication negotiation.
+///
+/// Reads the request header `[VER, CMD, RSV, ATYP]`:
+/// - Checks `VER == 0x05`
+/// - Checks `CMD == 0x01` (CONNECT). If CMD != 1, writes `REP 0x07` (Command not supported) and returns error.
+/// - Checks `RSV == 0x00`. If RSV != 0, writes `REP 0x01` (General failure) and returns error.
+/// - Parses destination address according to ATYP:
+///   - `0x01` IPv4: reads 4 octets
+///   - `0x03` Domain: reads 1 length octet L, then L ASCII octets
+///   - `0x04` IPv6: reads 16 octets
+///   - Other: writes `REP 0x08` (Address type not supported) and returns error.
+/// - Parses destination port: big-endian 16-bit integer `u16`.
+/// - Returns constructed `TargetAddr`.
+pub async fn parse_connect_request<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Result<TargetAddr, Socks5Error> {
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header).await?;
+
+    let [ver, cmd, rsv, atyp] = header;
+
+    if ver != SOCKS_VERSION {
+        return Err(Socks5Error::InvalidVersion(ver));
+    }
+
+    if cmd != CMD_CONNECT {
+        let _ = write_reply(stream, RepCode::CommandNotSupported).await;
+        return Err(Socks5Error::UnsupportedCommand(cmd));
+    }
+
+    if rsv != RSV_RESERVED {
+        let _ = write_reply(stream, RepCode::GeneralFailure).await;
+        return Err(Socks5Error::InvalidReserved(rsv));
+    }
+
+    parse_request_target(stream, atyp).await
+}
+
+/// Execute full SOCKS5 handshake (auth negotiation + request parsing for `CONNECT` or `UDP ASSOCIATE`).
+pub async fn handle_handshake_request<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    initial_byte: Option<u8>,
+) -> Result<Socks5Request, Socks5Error> {
+    negotiate_auth(stream, initial_byte).await?;
+    parse_request(stream).await
+}
+
+/// Convenience wrapper for inbound listener to execute handshake without prior peeked byte.
+#[inline]
+pub async fn handshake_and_parse_request<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Result<Socks5Request, Socks5Error> {
+    handle_handshake_request(stream, None).await
 }
 
 /// Convenience function to execute full SOCKS5 handshake (auth negotiation + CONNECT request parsing).
@@ -882,6 +976,57 @@ mod tests {
 
             write_reply(&mut server, RepCode::Success).await.unwrap();
             client_task.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn test_parse_request_udp_associate_and_reply_encoding() {
+        run_async(async {
+            let (mut client, mut server) = duplex(128);
+            let bind_v4: SocketAddr = "127.0.0.1:42000".parse().unwrap();
+
+            let client_task = tokio::spawn(async move {
+                client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+                let mut auth_resp = [0u8; 2];
+                client.read_exact(&mut auth_resp).await.unwrap();
+                assert_eq!(auth_resp, [0x05, 0x00]);
+
+                client
+                    .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .unwrap();
+
+                let mut reply = [0u8; 10];
+                client.read_exact(&mut reply).await.unwrap();
+                assert_eq!(reply[0..4], [0x05, 0x00, 0x00, 0x01]);
+                assert_eq!(&reply[4..8], &[127, 0, 0, 1]);
+                assert_eq!(u16::from_be_bytes([reply[8], reply[9]]), 42000);
+            });
+
+            let req = handshake_and_parse_request(&mut server).await.unwrap();
+            assert_eq!(req.command, Socks5Command::UdpAssociate);
+            assert_eq!(req.target, TargetAddr::from_ip(Ipv4Addr::UNSPECIFIED, 0));
+
+            send_udp_associate_reply(&mut server, bind_v4)
+                .await
+                .unwrap();
+            client_task.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn test_send_udp_associate_reply_ipv6() {
+        run_async(async {
+            let (mut client, mut server) = duplex(64);
+            let bind_v6: SocketAddr = "[::1]:54321".parse().unwrap();
+            send_udp_associate_reply(&mut server, bind_v6)
+                .await
+                .unwrap();
+            let mut reply = [0u8; 22];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[0..4], [0x05, 0x00, 0x00, 0x04]);
+            assert_eq!(&reply[4..20], &Ipv6Addr::LOCALHOST.octets());
+            assert_eq!(u16::from_be_bytes([reply[20], reply[21]]), 54321);
         });
     }
 }

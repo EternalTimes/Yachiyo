@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::io::{Error, ErrorKind};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -13,6 +13,7 @@ use tokio::time::Instant;
 
 use crate::address::{TargetAddr, TargetHost};
 use crate::outbound::DirectDialer;
+use crate::udp::encode_wire_target;
 
 const SOCKS5_VERSION: u8 = 0x05;
 const AUTH_NONE: u8 = 0x00;
@@ -20,6 +21,7 @@ const AUTH_USER_PASS: u8 = 0x02;
 const AUTH_NO_ACCEPTABLE: u8 = 0xFF;
 const USERPASS_SUBNEG_VERSION: u8 = 0x01;
 const CMD_CONNECT: u8 = 0x01;
+const CMD_UDP_ASSOCIATE: u8 = 0x03;
 const ATYP_IPV4: u8 = 0x01;
 const ATYP_DOMAIN: u8 = 0x03;
 const ATYP_IPV6: u8 = 0x04;
@@ -55,7 +57,16 @@ pub struct Socks5OutboundConfig {
 
 pub use crate::group::{OutboundRegistry, OutboundTarget, ResolvedOutbound};
 
-/// Outbound SOCKS5 TCP dialer (RFC 1928 + RFC 1929).
+/// Active upstream SOCKS5 UDP association returned by [`Socks5Dialer::associate_udp`].
+///
+/// Dropping `control_stream` signals the upstream SOCKS5 server to terminate the UDP relay.
+#[derive(Debug)]
+pub struct Socks5UdpAssociation {
+    pub control_stream: TcpStream,
+    pub relay_addr: SocketAddr,
+}
+
+/// Outbound SOCKS5 TCP & UDP dialer (RFC 1928 + RFC 1929).
 pub struct Socks5Dialer;
 
 impl Socks5Dialer {
@@ -68,8 +79,21 @@ impl Socks5Dialer {
     ) -> Result<TcpStream, Error> {
         let deadline = Instant::now() + connect_timeout;
 
-        match tokio::time::timeout_at(deadline, Self::dial_inner(cfg, target, deadline)).await {
-            Ok(res) => res,
+        match tokio::time::timeout_at(
+            deadline,
+            Self::request_inner(cfg, CMD_CONNECT, target, deadline),
+        )
+        .await
+        {
+            Ok(Ok((stream, _))) => {
+                tracing::info!(
+                    target = %target,
+                    server = %cfg.server,
+                    "outbound SOCKS5 connection established"
+                );
+                Ok(stream)
+            }
+            Ok(Err(e)) => Err(e),
             Err(_) => Err(Error::new(
                 ErrorKind::TimedOut,
                 format!(
@@ -80,11 +104,66 @@ impl Socks5Dialer {
         }
     }
 
-    async fn dial_inner(
+    /// Connects to `cfg.server`, performs SOCKS5 handshake/auth, and issues `UDP ASSOCIATE` (`0x03`).
+    pub async fn associate_udp(
         cfg: &Socks5OutboundConfig,
+        connect_timeout: Duration,
+    ) -> Result<Socks5UdpAssociation, Error> {
+        let deadline = Instant::now() + connect_timeout;
+        let wildcard = TargetAddr::from_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+
+        match tokio::time::timeout_at(
+            deadline,
+            Self::request_inner(cfg, CMD_UDP_ASSOCIATE, &wildcard, deadline),
+        )
+        .await
+        {
+            Ok(Ok((control_stream, bound_addr))) => {
+                let mut relay_addr = match bound_addr.host {
+                    TargetHost::Ip(ip) => SocketAddr::new(ip, bound_addr.port),
+                    TargetHost::Domain(_) => {
+                        let peer_ip = control_stream.peer_addr()?.ip();
+                        SocketAddr::new(peer_ip, bound_addr.port)
+                    }
+                };
+                if relay_addr.ip().is_unspecified() {
+                    let peer_ip = control_stream.peer_addr()?.ip();
+                    relay_addr.set_ip(peer_ip);
+                }
+                if relay_addr.port() == 0 {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "SOCKS5 server returned port 0 for UDP ASSOCIATE",
+                    ));
+                }
+
+                tracing::info!(
+                    server = %cfg.server,
+                    relay = %relay_addr,
+                    "outbound SOCKS5 UDP association established"
+                );
+                Ok(Socks5UdpAssociation {
+                    control_stream,
+                    relay_addr,
+                })
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(Error::new(
+                ErrorKind::TimedOut,
+                format!(
+                    "SOCKS5 outbound UDP ASSOCIATE via {} timed out after {:?}",
+                    cfg.server, connect_timeout
+                ),
+            )),
+        }
+    }
+
+    async fn request_inner(
+        cfg: &Socks5OutboundConfig,
+        cmd: u8,
         target: &TargetAddr,
         deadline: Instant,
-    ) -> Result<TcpStream, Error> {
+    ) -> Result<(TcpStream, TargetAddr), Error> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let mut stream = DirectDialer::new(remaining).dial(&cfg.server).await?;
 
@@ -147,38 +226,21 @@ impl Socks5Dialer {
             }
         }
 
-        // 3. Send CONNECT request
+        // 3. Send request (CONNECT or UDP ASSOCIATE)
         let mut req = Vec::with_capacity(32);
         req.push(SOCKS5_VERSION);
-        req.push(CMD_CONNECT);
+        req.push(cmd);
         req.push(0x00); // RSV
-        match &target.host {
-            TargetHost::Ip(IpAddr::V4(v4)) => {
-                req.push(ATYP_IPV4);
-                req.extend_from_slice(&v4.octets());
-            }
-            TargetHost::Ip(IpAddr::V6(v6)) => {
-                req.push(ATYP_IPV6);
-                req.extend_from_slice(&v6.octets());
-            }
-            TargetHost::Domain(domain) => {
-                let d_bytes = domain.as_bytes();
-                if d_bytes.is_empty() || d_bytes.len() > 255 {
-                    return Err(Error::new(
-                        ErrorKind::InvalidInput,
-                        format!("invalid SOCKS5 domain length: {}", d_bytes.len()),
-                    ));
-                }
-                req.push(ATYP_DOMAIN);
-                req.push(d_bytes.len() as u8);
-                req.extend_from_slice(d_bytes);
-            }
-        }
-        req.extend_from_slice(&target.port.to_be_bytes());
+        encode_wire_target(&mut req, target).map_err(|e| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                format!("invalid SOCKS5 target address: {e}"),
+            )
+        })?;
         stream.write_all(&req).await?;
         stream.flush().await?;
 
-        // 4. Read CONNECT reply
+        // 4. Read reply
         let mut hdr = [0u8; 4];
         stream.read_exact(&mut hdr).await?;
         if hdr[0] != SOCKS5_VERSION {
@@ -188,20 +250,34 @@ impl Socks5Dialer {
             ));
         }
 
-        // Consume bound address regardless of rep so stream framing stays clean.
-        match hdr[3] {
+        // Parse bound address regardless of rep so stream framing stays clean.
+        let bnd_host = match hdr[3] {
             ATYP_IPV4 => {
-                let mut skip = [0u8; 6];
-                stream.read_exact(&mut skip).await?;
+                let mut octets = [0u8; 4];
+                stream.read_exact(&mut octets).await?;
+                TargetHost::Ip(IpAddr::V4(Ipv4Addr::from(octets)))
             }
             ATYP_IPV6 => {
-                let mut skip = [0u8; 18];
-                stream.read_exact(&mut skip).await?;
+                let mut octets = [0u8; 16];
+                stream.read_exact(&mut octets).await?;
+                TargetHost::Ip(IpAddr::V6(Ipv6Addr::from(octets)))
             }
             ATYP_DOMAIN => {
                 let len = stream.read_u8().await? as usize;
-                let mut skip = vec![0u8; len + 2];
-                stream.read_exact(&mut skip).await?;
+                let mut domain_buf = vec![0u8; len];
+                stream.read_exact(&mut domain_buf).await?;
+                let domain_str = String::from_utf8(domain_buf).map_err(|e| {
+                    Error::new(
+                        ErrorKind::InvalidData,
+                        format!("non-UTF8 SOCKS5 reply domain: {e}"),
+                    )
+                })?;
+                TargetHost::parse(&domain_str).map_err(|e| {
+                    Error::new(
+                        ErrorKind::InvalidData,
+                        format!("invalid SOCKS5 reply domain: {e}"),
+                    )
+                })?
             }
             other => {
                 return Err(Error::new(
@@ -209,18 +285,16 @@ impl Socks5Dialer {
                     format!("unexpected SOCKS5 reply ATYP 0x{other:02x}"),
                 ));
             }
-        }
+        };
+        let mut port_buf = [0u8; 2];
+        stream.read_exact(&mut port_buf).await?;
+        let bnd_port = u16::from_be_bytes(port_buf);
 
         if hdr[1] != 0x00 {
             return Err(map_rep_to_io_error(hdr[1], target));
         }
 
-        tracing::info!(
-            target = %target,
-            server = %cfg.server,
-            "outbound SOCKS5 connection established"
-        );
-        Ok(stream)
+        Ok((stream, TargetAddr::new(bnd_host, bnd_port)))
     }
 }
 
@@ -412,6 +486,46 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
 
+            server_task.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn test_socks5_dialer_associate_udp_unspecified_fallback() {
+        run_async(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let server_addr = listener.local_addr().unwrap();
+
+            let server_task = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut auth_hdr = [0u8; 3];
+                sock.read_exact(&mut auth_hdr).await.unwrap();
+                sock.write_all(&[0x05, 0x00]).await.unwrap();
+
+                let mut req = [0u8; 10];
+                sock.read_exact(&mut req).await.unwrap();
+                assert_eq!(req[0], 0x05);
+                assert_eq!(req[1], 0x03); // CMD_UDP_ASSOCIATE
+
+                // Return 0.0.0.0:45678 to verify fallback to control peer IP (127.0.0.1)
+                let port: u16 = 45678;
+                let mut rep = vec![0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0];
+                rep.extend_from_slice(&port.to_be_bytes());
+                sock.write_all(&rep).await.unwrap();
+            });
+
+            let cfg = Socks5OutboundConfig {
+                server: TargetAddr::from(server_addr),
+                auth: Socks5Auth::None,
+            };
+            let assoc = Socks5Dialer::associate_udp(&cfg, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(
+                assoc.relay_addr,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 45678)
+            );
+            drop(assoc);
             server_task.await.unwrap();
         });
     }

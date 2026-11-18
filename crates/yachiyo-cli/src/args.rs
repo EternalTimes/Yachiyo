@@ -8,7 +8,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use yachiyo_core::connection::DEFAULT_MAX_CONNECTIONS;
-use yachiyo_core::{Config, ConfigError, OutboundRegistry, RuleSet};
+use yachiyo_core::{
+    Config, ConfigError, DEFAULT_MAX_UDP_SESSIONS, DEFAULT_UDP_IDLE_TIMEOUT, OutboundRegistry,
+    RuleSet,
+};
 use yachiyo_inbound::InboundConfig;
 
 /// Default mixed listener endpoint when no specific listener flags are provided.
@@ -273,6 +276,8 @@ impl CliArgs {
             handshake_timeout: Duration::from_secs(self.handshake_timeout),
             connect_timeout: Duration::from_secs(self.connect_timeout),
             idle_timeout: Duration::from_secs(self.idle_timeout),
+            udp_idle_timeout: DEFAULT_UDP_IDLE_TIMEOUT,
+            max_udp_sessions: DEFAULT_MAX_UDP_SESSIONS,
             rules: Arc::new(RuleSet::default_direct()),
             outbounds: Arc::new(OutboundRegistry::new()),
             config_generation: 0,
@@ -290,6 +295,8 @@ impl CliArgs {
                 handshake_timeout: cfg.timeouts.handshake,
                 connect_timeout: cfg.timeouts.connect,
                 idle_timeout: cfg.timeouts.idle,
+                udp_idle_timeout: cfg.timeouts.udp_idle,
+                max_udp_sessions: cfg.limits.max_udp_sessions,
                 rules: Arc::new(cfg.rules),
                 outbounds: Arc::new(cfg.outbounds),
                 config_generation: 1,

@@ -21,6 +21,7 @@ pub enum InboundKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Network {
     Tcp,
+    Udp,
 }
 
 /// Immutable per-connection metadata established after inbound handshake.

@@ -69,6 +69,9 @@ pub enum ConfigError {
     #[error("invalid limits.max_connections: must be greater than 0")]
     ZeroMaxConnections,
 
+    #[error("invalid limits.max_udp_sessions: must be greater than 0")]
+    ZeroMaxUdpSessions,
+
     #[error("rules count {count} exceeds maximum of {MAX_RULES}")]
     TooManyRules { count: usize },
 
@@ -193,6 +196,8 @@ struct RawTimeoutsConfig {
     connect_secs: u64,
     #[serde(default = "default_idle_secs")]
     idle_secs: u64,
+    #[serde(default = "default_udp_idle_secs")]
+    udp_idle_secs: u64,
     #[serde(default = "default_drain_secs")]
     drain_secs: u64,
 }
@@ -203,6 +208,7 @@ impl Default for RawTimeoutsConfig {
             handshake_secs: default_handshake_secs(),
             connect_secs: default_connect_secs(),
             idle_secs: default_idle_secs(),
+            udp_idle_secs: default_udp_idle_secs(),
             drain_secs: default_drain_secs(),
         }
     }
@@ -213,12 +219,15 @@ impl Default for RawTimeoutsConfig {
 struct RawLimitsConfig {
     #[serde(default = "default_max_connections")]
     max_connections: usize,
+    #[serde(default = "default_max_udp_sessions")]
+    max_udp_sessions: usize,
 }
 
 impl Default for RawLimitsConfig {
     fn default() -> Self {
         Self {
             max_connections: default_max_connections(),
+            max_udp_sessions: default_max_udp_sessions(),
         }
     }
 }
@@ -247,11 +256,17 @@ fn default_connect_secs() -> u64 {
 fn default_idle_secs() -> u64 {
     300
 }
+fn default_udp_idle_secs() -> u64 {
+    crate::udp::DEFAULT_UDP_IDLE_TIMEOUT.as_secs()
+}
 fn default_drain_secs() -> u64 {
     5
 }
 fn default_max_connections() -> usize {
     1024
+}
+fn default_max_udp_sessions() -> usize {
+    crate::udp::DEFAULT_MAX_UDP_SESSIONS
 }
 fn default_log_level() -> String {
     "info".to_string()
@@ -272,6 +287,7 @@ pub struct TimeoutsConfig {
     pub handshake: Duration,
     pub connect: Duration,
     pub idle: Duration,
+    pub udp_idle: Duration,
     pub drain: Duration,
 }
 
@@ -279,6 +295,7 @@ pub struct TimeoutsConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LimitsConfig {
     pub max_connections: usize,
+    pub max_udp_sessions: usize,
 }
 
 /// Validated logging configuration.
@@ -381,6 +398,11 @@ impl Config {
         if raw.timeouts.idle_secs == 0 {
             return Err(ConfigError::ZeroTimeout { field: "idle_secs" });
         }
+        if raw.timeouts.udp_idle_secs == 0 {
+            return Err(ConfigError::ZeroTimeout {
+                field: "udp_idle_secs",
+            });
+        }
         if raw.timeouts.drain_secs == 0 {
             return Err(ConfigError::ZeroTimeout {
                 field: "drain_secs",
@@ -389,6 +411,9 @@ impl Config {
 
         if raw.limits.max_connections == 0 {
             return Err(ConfigError::ZeroMaxConnections);
+        }
+        if raw.limits.max_udp_sessions == 0 {
+            return Err(ConfigError::ZeroMaxUdpSessions);
         }
 
         if raw.rules.len() > MAX_RULES {
@@ -759,10 +784,12 @@ impl Config {
                 handshake: Duration::from_secs(raw.timeouts.handshake_secs),
                 connect: Duration::from_secs(raw.timeouts.connect_secs),
                 idle: Duration::from_secs(raw.timeouts.idle_secs),
+                udp_idle: Duration::from_secs(raw.timeouts.udp_idle_secs),
                 drain: Duration::from_secs(raw.timeouts.drain_secs),
             },
             limits: LimitsConfig {
                 max_connections: raw.limits.max_connections,
+                max_udp_sessions: raw.limits.max_udp_sessions,
             },
             logging: LoggingConfig {
                 level: raw.logging.level,
@@ -1312,5 +1339,47 @@ rules:
             }
             other => panic!("expected missing ca_cert error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_udp_timeouts_and_limits_validation() {
+        let valid_yaml = r#"
+schema_version: 1
+timeouts:
+  udp_idle_secs: 90
+limits:
+  max_udp_sessions: 2048
+rules:
+  - MATCH,DIRECT
+"#;
+        let cfg = Config::from_yaml_str(valid_yaml).unwrap();
+        assert_eq!(cfg.timeouts.udp_idle, Duration::from_secs(90));
+        assert_eq!(cfg.limits.max_udp_sessions, 2048);
+
+        let zero_udp_idle = r#"
+schema_version: 1
+timeouts:
+  udp_idle_secs: 0
+rules:
+  - MATCH,DIRECT
+"#;
+        assert!(matches!(
+            Config::from_yaml_str(zero_udp_idle),
+            Err(ConfigError::ZeroTimeout {
+                field: "udp_idle_secs"
+            })
+        ));
+
+        let zero_udp_sessions = r#"
+schema_version: 1
+limits:
+  max_udp_sessions: 0
+rules:
+  - MATCH,DIRECT
+"#;
+        assert!(matches!(
+            Config::from_yaml_str(zero_udp_sessions),
+            Err(ConfigError::ZeroMaxUdpSessions)
+        ));
     }
 }

@@ -15,6 +15,7 @@ pub mod outbound;
 pub mod rule;
 pub mod socks5_outbound;
 pub mod trojan;
+pub mod udp;
 
 pub use address::{AddressParseError, TargetAddr, TargetHost};
 pub use config::{CURRENT_SCHEMA_VERSION, Config, ConfigError, is_loopback_socket_addr};
@@ -36,9 +37,16 @@ pub use group::{
 };
 pub use outbound::{DirectDialer, dial_direct};
 pub use rule::{IpCidr, Policy, Rule, RuleError, RuleMatch, RuleSet};
-pub use socks5_outbound::{Socks5Auth, Socks5Dialer, Socks5OutboundConfig};
+pub use socks5_outbound::{Socks5Auth, Socks5Dialer, Socks5OutboundConfig, Socks5UdpAssociation};
 pub use trojan::{
-    SkipServerVerification, TrojanDialer, TrojanOutboundConfig, build_tls_client_config,
-    build_tls_client_config_with_ca, encode_trojan_header, load_ca_certs_from_bytes,
+    SkipServerVerification, TROJAN_CMD_CONNECT, TROJAN_CMD_UDP_ASSOCIATE, TrojanDialer,
+    TrojanOutboundConfig, build_tls_client_config, build_tls_client_config_with_ca,
+    encode_trojan_header, encode_trojan_header_with_cmd, load_ca_certs_from_bytes,
     load_ca_certs_from_file, sha224_digest, sha224_hex, sha224_hex_bytes,
+};
+pub use udp::{
+    DEFAULT_MAX_UDP_SESSIONS, DEFAULT_UDP_IDLE_TIMEOUT, MAX_UDP_PACKET_SIZE, MAX_UDP_PAYLOAD_SIZE,
+    Socks5UdpPacket, UdpCodecError, decode_socks5_udp_packet, decode_wire_target,
+    encode_socks5_udp_packet, encode_trojan_udp_packet, encode_wire_target, read_trojan_udp_packet,
+    read_wire_target, resolve_udp_target,
 };

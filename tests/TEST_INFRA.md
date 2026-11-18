@@ -157,7 +157,7 @@ An in-process asynchronous TCP server that acts as the target server for proxy f
 | SOCKS5 Auth (unsupported methods) | `[0x05, 0x01, 0x02]` | `[0x05, 0xFF]` | RFC 1928 §3 |
 | SOCKS5 CONNECT IPv4 Success | `[0x05, 0x01, 0x00, 0x01, IP, Port]` | `[0x05, 0x00, 0x00, 0x01, BndIP, BndPort]` | RFC 1928 §4 |
 | SOCKS5 CONNECT Command BIND | `[0x05, 0x02, 0x00, ...]` | `REP = 0x07` (Command not supported) | RFC 1928 §5 |
-| SOCKS5 CONNECT Command UDP | `[0x05, 0x03, 0x00, ...]` | `REP = 0x07` (Command not supported) | RFC 1928 §5 |
+| SOCKS5 UDP ASSOCIATE | `[0x05, 0x03, 0x00, 0x01, 0,0,0,0, 0,0]` | `REP = 0x00` with bound UDP endpoint | RFC 1928 §5 / §7 (M3.1) |
 | SOCKS5 CONNECT Invalid ATYP | `[0x05, 0x01, 0x00, 0x02, ...]` | `REP = 0x08` (Address type not supported) | RFC 1928 §5 |
 | SOCKS5 Destination Unreachable | CONNECT to non-listening port | `REP = 0x04` or `0x05` | RFC 1928 §5 |
 | HTTP CONNECT Success | `CONNECT host:port HTTP/1.1\r\n\r\n` | `HTTP/1.1 200 Connection Established\r\n\r\n` | RFC 9110 §9.3.6 |

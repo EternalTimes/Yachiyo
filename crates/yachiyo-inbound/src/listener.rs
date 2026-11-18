@@ -8,20 +8,22 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
 use yachiyo_core::{
-    ConnMetadata, ConnectionGuard, ConnectionTracker, DiagnosticsTracker, InboundKind, Network,
-    OutboundRegistry, OutboundStream, Policy, ResolvedOutbound, RuleSet, Socks5Dialer, TargetAddr,
-    TrojanDialer, copy_bidirectional_with_idle_timeout, dial_direct,
+    ConnMetadata, ConnectionGuard, ConnectionTracker, DEFAULT_MAX_UDP_SESSIONS,
+    DEFAULT_UDP_IDLE_TIMEOUT, DiagnosticsTracker, InboundKind, Network, OutboundRegistry,
+    OutboundStream, Policy, ResolvedOutbound, RuleSet, Socks5Dialer, TargetAddr, TrojanDialer,
+    copy_bidirectional_with_idle_timeout, dial_direct,
 };
 
 use crate::http::{self, HttpParseError};
 use crate::sniffer::{self, Protocol, SniffError};
-use crate::socks5::{self, Socks5Error};
+use crate::socks5::{self, Socks5Command, Socks5Error};
+use crate::udp_relay;
 
 /// Internal error during inbound handshake phase.
 #[derive(Debug, thiserror::Error)]
@@ -49,6 +51,10 @@ pub struct InboundConfig {
     pub connect_timeout: Duration,
     /// Bidirectional forwarding idle timeout (300 seconds default).
     pub idle_timeout: Duration,
+    /// UDP association idle timeout (60 seconds default).
+    pub udp_idle_timeout: Duration,
+    /// Maximum concurrent upstream UDP relay sessions (1024 default).
+    pub max_udp_sessions: usize,
     /// Ordered rule set for connection policy evaluation.
     pub rules: Arc<RuleSet>,
     /// Named outbound registry (e.g. SOCKS5 upstream nodes).
@@ -66,6 +72,8 @@ pub struct RuntimeSnapshot {
     pub connect_timeout: Duration,
     /// Bidirectional forwarding idle timeout.
     pub idle_timeout: Duration,
+    /// UDP association idle timeout.
+    pub udp_idle_timeout: Duration,
     /// Ordered rule set for connection policy evaluation.
     pub rules: Arc<RuleSet>,
     /// Named outbound registry (e.g. SOCKS5 upstream nodes).
@@ -80,6 +88,7 @@ impl From<&InboundConfig> for RuntimeSnapshot {
             handshake_timeout: config.handshake_timeout,
             connect_timeout: config.connect_timeout,
             idle_timeout: config.idle_timeout,
+            udp_idle_timeout: config.udp_idle_timeout,
             rules: Arc::clone(&config.rules),
             outbounds: Arc::clone(&config.outbounds),
             config_generation: config.config_generation,
@@ -96,6 +105,8 @@ impl Default for InboundConfig {
             handshake_timeout: Duration::from_secs(10),
             connect_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(300),
+            udp_idle_timeout: DEFAULT_UDP_IDLE_TIMEOUT,
+            max_udp_sessions: DEFAULT_MAX_UDP_SESSIONS,
             rules: Arc::new(RuleSet::default_direct()),
             outbounds: Arc::new(OutboundRegistry::new()),
             config_generation: 0,
@@ -144,6 +155,7 @@ pub struct InboundListener {
     listeners: Vec<(ListenerKind, TcpListener)>,
     snapshot_tx: watch::Sender<Arc<RuntimeSnapshot>>,
     tracker: ConnectionTracker,
+    udp_session_tracker: ConnectionTracker,
     diagnostics: Arc<DiagnosticsTracker>,
 }
 
@@ -191,11 +203,13 @@ impl InboundListener {
         }
 
         let (snapshot_tx, _) = watch::channel(Arc::new(RuntimeSnapshot::from(&config)));
+        let udp_session_tracker = ConnectionTracker::new(config.max_udp_sessions);
 
         Ok(Self {
             listeners,
             snapshot_tx,
             tracker,
+            udp_session_tracker,
             diagnostics,
         })
     }
@@ -237,10 +251,20 @@ impl InboundListener {
             let rx = shutdown_rx.clone();
             let snapshot_rx = self.snapshot_tx.subscribe();
             let tracker = self.tracker.clone();
+            let udp_session_tracker = self.udp_session_tracker.clone();
             let diagnostics = Arc::clone(&self.diagnostics);
 
             join_set.spawn(async move {
-                accept_loop(kind, listener, snapshot_rx, tracker, diagnostics, rx).await;
+                accept_loop(
+                    kind,
+                    listener,
+                    snapshot_rx,
+                    tracker,
+                    udp_session_tracker,
+                    diagnostics,
+                    rx,
+                )
+                .await;
             });
         }
 
@@ -262,6 +286,7 @@ async fn accept_loop(
     listener: TcpListener,
     snapshot_rx: watch::Receiver<Arc<RuntimeSnapshot>>,
     tracker: ConnectionTracker,
+    udp_session_tracker: ConnectionTracker,
     diagnostics: Arc<DiagnosticsTracker>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -303,6 +328,8 @@ async fn accept_loop(
 
                 let conn_snapshot = snapshot_rx.borrow().clone();
                 let conn_diagnostics = Arc::clone(&diagnostics);
+                let conn_udp_tracker = udp_session_tracker.clone();
+                let conn_shutdown_rx = shutdown_rx.clone();
                 tokio::spawn(async move {
                     handle_inbound_connection(
                         kind,
@@ -310,7 +337,9 @@ async fn accept_loop(
                         peer_addr,
                         conn_snapshot,
                         guard,
+                        conn_udp_tracker,
                         conn_diagnostics,
+                        conn_shutdown_rx,
                     )
                     .await;
                 });
@@ -329,13 +358,24 @@ async fn accept_loop(
     }
 }
 
+enum HandshakeOutcome {
+    TcpConnect {
+        protocol: Protocol,
+        target: TargetAddr,
+        initial_data: Option<Vec<u8>>,
+    },
+    Socks5UdpAssociate {
+        client_hint: TargetAddr,
+    },
+}
+
 /// Helper function to execute the protocol handshake and target parsing.
 async fn perform_handshake(
     kind: ListenerKind,
     stream: &mut TcpStream,
     peer_addr: SocketAddr,
     config: &RuntimeSnapshot,
-) -> Result<Option<(Protocol, TargetAddr, Option<Vec<u8>>)>, HandshakeError> {
+) -> Result<Option<HandshakeOutcome>, HandshakeError> {
     let protocol = match kind {
         ListenerKind::Socks5 => Protocol::Socks5,
         ListenerKind::Http => Protocol::HttpConnect,
@@ -352,8 +392,17 @@ async fn perform_handshake(
 
     match protocol {
         Protocol::Socks5 => {
-            let target = socks5::handshake_and_parse(stream).await?;
-            Ok(Some((protocol, target, None)))
+            let req = socks5::handshake_and_parse_request(stream).await?;
+            match req.command {
+                Socks5Command::Connect => Ok(Some(HandshakeOutcome::TcpConnect {
+                    protocol,
+                    target: req.target,
+                    initial_data: None,
+                })),
+                Socks5Command::UdpAssociate => Ok(Some(HandshakeOutcome::Socks5UdpAssociate {
+                    client_hint: req.target,
+                })),
+            }
         }
         Protocol::HttpConnect => {
             let req = http::handshake_and_parse(stream).await?;
@@ -362,31 +411,33 @@ async fn perform_handshake(
             } else {
                 Some(req.pipelined_payload)
             };
-            Ok(Some((protocol, req.target, initial)))
+            Ok(Some(HandshakeOutcome::TcpConnect {
+                protocol,
+                target: req.target,
+                initial_data: initial,
+            }))
         }
         Protocol::CleanClose => Ok(None),
     }
 }
 
 /// Orchestrates the 4-phase lifecycle of an accepted connection.
+#[allow(clippy::too_many_arguments)]
 async fn handle_inbound_connection(
     kind: ListenerKind,
     mut stream: TcpStream,
     peer_addr: SocketAddr,
     config: Arc<RuntimeSnapshot>,
     _guard: ConnectionGuard,
+    udp_session_tracker: ConnectionTracker,
     diagnostics: Arc<DiagnosticsTracker>,
+    shutdown_rx: watch::Receiver<bool>,
 ) {
     // Phase 1: Inbound Handshake & Target Extraction (bounded by handshake_timeout)
     let handshake_fut = perform_handshake(kind, &mut stream, peer_addr, &config);
 
-    let (protocol, target, initial_data) = match tokio::time::timeout(
-        config.handshake_timeout,
-        handshake_fut,
-    )
-    .await
-    {
-        Ok(Ok(Some(triplet))) => triplet,
+    let outcome = match tokio::time::timeout(config.handshake_timeout, handshake_fut).await {
+        Ok(Ok(Some(outcome))) => outcome,
         Ok(Ok(None)) => return, // Clean health probe EOF without error
         Ok(Err(e)) => {
             debug!(peer = %peer_addr, error = %e, "handshake parsing failed or connection aborted");
@@ -398,12 +449,76 @@ async fn handle_inbound_connection(
         }
     };
 
-    // Phase 2: Build Connection Metadata & Evaluate Rules
     let inbound_kind = match kind {
         ListenerKind::Mixed => InboundKind::Mixed,
         ListenerKind::Socks5 => InboundKind::Socks5,
         ListenerKind::Http => InboundKind::Http,
     };
+
+    let (protocol, target, initial_data) = match outcome {
+        HandshakeOutcome::TcpConnect {
+            protocol,
+            target,
+            initial_data,
+        } => (protocol, target, initial_data),
+        HandshakeOutcome::Socks5UdpAssociate { client_hint } => {
+            let local_ip = match stream.local_addr() {
+                Ok(addr) => addr.ip(),
+                Err(e) => {
+                    warn!(peer = %peer_addr, error = %e, "failed to query local_addr for UDP ASSOCIATE");
+                    let _ = socks5::send_error_reply(&mut stream, &e).await;
+                    return;
+                }
+            };
+
+            let udp_socket = match UdpSocket::bind(SocketAddr::new(local_ip, 0)).await {
+                Ok(sock) => sock,
+                Err(e) => {
+                    warn!(peer = %peer_addr, bind_ip = %local_ip, error = %e, "failed to bind UDP relay socket");
+                    let _ = socks5::send_error_reply(&mut stream, &e).await;
+                    return;
+                }
+            };
+
+            let mut reply_addr = match udp_socket.local_addr() {
+                Ok(addr) => addr,
+                Err(e) => {
+                    let _ = socks5::send_error_reply(&mut stream, &e).await;
+                    return;
+                }
+            };
+            if reply_addr.ip().is_unspecified() {
+                reply_addr.set_ip(local_ip);
+            }
+
+            if let Err(e) = socks5::send_udp_associate_reply(&mut stream, reply_addr).await {
+                warn!(peer = %peer_addr, error = %e, "failed to send SOCKS5 UDP ASSOCIATE reply");
+                return;
+            }
+
+            let meta = ConnMetadata::new(
+                inbound_kind,
+                Network::Udp,
+                client_hint.clone(),
+                peer_addr,
+                config.config_generation,
+            );
+            udp_relay::run_udp_association(
+                meta,
+                stream,
+                client_hint,
+                udp_socket,
+                config,
+                udp_session_tracker,
+                diagnostics,
+                shutdown_rx,
+            )
+            .await;
+            return;
+        }
+    };
+
+    // Phase 2: Build Connection Metadata & Evaluate Rules
     let meta = ConnMetadata::new(
         inbound_kind,
         Network::Tcp,
