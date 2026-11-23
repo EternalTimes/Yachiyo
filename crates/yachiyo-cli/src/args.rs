@@ -10,7 +10,7 @@ use std::time::Duration;
 use yachiyo_core::connection::DEFAULT_MAX_CONNECTIONS;
 use yachiyo_core::{
     Config, ConfigError, DEFAULT_MAX_UDP_SESSIONS, DEFAULT_UDP_IDLE_TIMEOUT, OutboundRegistry,
-    RuleSet,
+    Resolver, RuleSet,
 };
 use yachiyo_inbound::InboundConfig;
 
@@ -278,6 +278,7 @@ impl CliArgs {
             idle_timeout: Duration::from_secs(self.idle_timeout),
             udp_idle_timeout: DEFAULT_UDP_IDLE_TIMEOUT,
             max_udp_sessions: DEFAULT_MAX_UDP_SESSIONS,
+            resolver: Resolver::system_default(),
             rules: Arc::new(RuleSet::default_direct()),
             outbounds: Arc::new(OutboundRegistry::new()),
             config_generation: 0,
@@ -297,6 +298,7 @@ impl CliArgs {
                 idle_timeout: cfg.timeouts.idle,
                 udp_idle_timeout: cfg.timeouts.udp_idle,
                 max_udp_sessions: cfg.limits.max_udp_sessions,
+                resolver: Arc::new(Resolver::new(cfg.dns)),
                 rules: Arc::new(cfg.rules),
                 outbounds: Arc::new(cfg.outbounds),
                 config_generation: 1,

@@ -7,7 +7,8 @@
   - **M2（`v0.1` 代码与互通/负载基线）**：`done`（8 小时无人值守浸泡入口已就绪，待挂机跑满）。已完成 `SIGHUP` 原子配置快照热重载、`Selector` / `UrlTest` / `Fallback` 策略组与主动 HTTP 204 探针、Unix 域套接字 IPC 状态与诊断、Trojan TCP 出站（支持 `ca_cert` 严格证书校验）、全量依赖许可审计（见 [DEPENDENCIES.md](DEPENDENCIES.md)）、与独立 `Xray 26.3.27` 服务端互通测试（Tier 9）及四阶段可重复负载基线测量（见 [BENCHMARKS.md](BENCHMARKS.md)）。
 - **当前进行阶段**：**M3（`v0.2`）**——`in-progress`：
   - **M3.1（显式 UDP 代理链路）**：`done`。已完成 SOCKS5 `UDP ASSOCIATE`（`0x03`）入站、按数据报目标顺序规则求值、`DIRECT` / `REJECT` / `SOCKS5` UDP（含 RFC 1929 认证）/ `Trojan` UDP（`0x03` + 严格 TLS）出站、有界会话上限（`limits.max_udp_sessions`）与空闲超时（`timeouts.udp_idle_secs`）、Tier 10 端到端及独立 `Xray` Trojan UDP 互通测试。
-  - **下一步（M3.2 + 并行调研）**：独立 DNS 解析模块（真实 IP 模式、bootstrap 隔离、DoH/DoT、TTL 缓存），并并行开展 `YAC-003`（TUN 用户态网络栈许可审查）与 `YAC-004` / `D05`（macOS TUN 路线实验核查，尚未定案）。
+  - **M3.2（独立 DNS 解析模块）**：`done`。已完成纯 Rust `resolver` 模块（Plain UDP/TCP DNS 含 TC=1 自动切 TCP、DoT `tls://`、DoH `https://`、严格证书校验与 `ca_cert`）、`bootstrap` 隔离防环、有界 TTL 正/负缓存、显式 `fallback`（不静默退回系统解析器）、`SIGHUP` 热重载及 Tier 11 端到端集成测试。
+  - **下一步（M3.3 并行调研与定案）**：完成 `YAC-003`（TUN 用户态网络栈许可审查）与 `YAC-004` / `D05`（macOS `utun + helper` vs `Network Extension` 实机权限、签名、分发与恢复实验记录），定案后再进入 macOS TUN 实现与 24h 稳定性验收。
 
 ## 1. 里程碑
 

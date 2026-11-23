@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -13,6 +13,10 @@ use crate::address::TargetAddr;
 use crate::group::{
     FallbackGroup, OutboundRegistry, OutboundTarget, SelectorGroup, UrlTestGroup,
     parse_http_probe_url,
+};
+use crate::resolver::{
+    DEFAULT_DNS_CACHE_SIZE, DEFAULT_DNS_MAX_TTL, DEFAULT_DNS_NEGATIVE_TTL, DEFAULT_DNS_TIMEOUT,
+    DnsConfig, DnsConfigError,
 };
 use crate::rule::{Policy, Rule, RuleError, RuleSet};
 use crate::socks5_outbound::{Socks5Auth, Socks5OutboundConfig};
@@ -93,6 +97,9 @@ pub enum ConfigError {
 
     #[error("rule at index {index} references undefined outbound '{name}'")]
     UnknownOutboundReference { index: usize, name: String },
+
+    #[error("invalid dns configuration: {0}")]
+    InvalidDns(#[from] DnsConfigError),
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,8 +115,63 @@ struct RawConfig {
     #[serde(default)]
     logging: RawLoggingConfig,
     #[serde(default)]
+    dns: Option<RawDnsConfig>,
+    #[serde(default)]
     outbounds: BTreeMap<String, RawOutboundConfig>,
     rules: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDnsConfig {
+    #[serde(default = "default_dns_enable")]
+    enable: bool,
+    #[serde(default = "default_dns_mode")]
+    mode: String,
+    #[serde(default)]
+    nameservers: Vec<String>,
+    #[serde(default)]
+    fallback: Vec<String>,
+    #[serde(default)]
+    bootstrap: Vec<String>,
+    #[serde(default = "default_dns_timeout_secs")]
+    timeout_secs: u64,
+    #[serde(default = "default_dns_cache_size")]
+    cache_size: usize,
+    #[serde(default)]
+    min_ttl_secs: u64,
+    #[serde(default = "default_dns_max_ttl_secs")]
+    max_ttl_secs: u64,
+    #[serde(default = "default_dns_negative_ttl_secs")]
+    negative_ttl_secs: u64,
+    #[serde(default = "default_dns_prefer_ipv4")]
+    prefer_ipv4: bool,
+    #[serde(default)]
+    ca_cert: Option<String>,
+    #[serde(default)]
+    skip_cert_verify: bool,
+}
+
+fn default_dns_enable() -> bool {
+    true
+}
+fn default_dns_mode() -> String {
+    "real-ip".to_string()
+}
+fn default_dns_timeout_secs() -> u64 {
+    DEFAULT_DNS_TIMEOUT.as_secs()
+}
+fn default_dns_cache_size() -> usize {
+    DEFAULT_DNS_CACHE_SIZE
+}
+fn default_dns_max_ttl_secs() -> u64 {
+    DEFAULT_DNS_MAX_TTL.as_secs()
+}
+fn default_dns_negative_ttl_secs() -> u64 {
+    DEFAULT_DNS_NEGATIVE_TTL.as_secs()
+}
+fn default_dns_prefer_ipv4() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -312,6 +374,7 @@ pub struct Config {
     pub timeouts: TimeoutsConfig,
     pub limits: LimitsConfig,
     pub logging: LoggingConfig,
+    pub dns: DnsConfig,
     pub outbounds: OutboundRegistry,
     pub rules: RuleSet,
 }
@@ -772,6 +835,25 @@ impl Config {
         }
         let rules = RuleSet::new(parsed_rules)?;
 
+        let dns = match raw.dns {
+            Some(raw_dns) => DnsConfig::build(
+                raw_dns.enable,
+                &raw_dns.mode,
+                &raw_dns.nameservers,
+                &raw_dns.fallback,
+                &raw_dns.bootstrap,
+                raw_dns.timeout_secs,
+                raw_dns.cache_size,
+                raw_dns.min_ttl_secs,
+                raw_dns.max_ttl_secs,
+                raw_dns.negative_ttl_secs,
+                raw_dns.prefer_ipv4,
+                raw_dns.ca_cert.map(PathBuf::from),
+                raw_dns.skip_cert_verify,
+            )?,
+            None => DnsConfig::default(),
+        };
+
         Ok(Self {
             schema_version: raw.schema_version,
             listeners: ListenersConfig {
@@ -794,6 +876,7 @@ impl Config {
             logging: LoggingConfig {
                 level: raw.logging.level,
             },
+            dns,
             outbounds,
             rules,
         })

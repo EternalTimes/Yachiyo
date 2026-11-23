@@ -20,9 +20,10 @@ use tracing::{debug, info, warn};
 
 use yachiyo_core::{
     ConnMetadata, ConnectionGuard, ConnectionTracker, DiagnosticsTracker, MAX_UDP_PACKET_SIZE,
-    Policy, ResolvedOutbound, Socks5Auth, Socks5Dialer, Socks5OutboundConfig, TargetAddr,
-    TargetHost, TrojanDialer, TrojanOutboundConfig, decode_socks5_udp_packet,
-    encode_socks5_udp_packet, encode_trojan_udp_packet, read_trojan_udp_packet, resolve_udp_target,
+    Policy, ResolvePurpose, ResolvedOutbound, Resolver, Socks5Auth, Socks5Dialer,
+    Socks5OutboundConfig, TargetAddr, TargetHost, TrojanDialer, TrojanOutboundConfig,
+    decode_socks5_udp_packet, encode_socks5_udp_packet, encode_trojan_udp_packet,
+    read_trojan_udp_packet, resolve_udp_target_with_resolver,
 };
 
 use crate::listener::RuntimeSnapshot;
@@ -201,7 +202,10 @@ pub async fn run_udp_association(
                 let payload = pkt.payload.to_vec();
                 let payload_len = payload.len() as u64;
 
-                let rule_match = config.rules.evaluate(&target).await;
+                let rule_match = config
+                    .rules
+                    .evaluate_with_resolver(&target, &config.resolver)
+                    .await;
                 debug!(
                     conn_id = meta.conn_id,
                     target = %target,
@@ -281,22 +285,50 @@ pub async fn run_udp_association(
                 let r_reply_tx = reply_tx.clone();
                 let r_stop_rx = relay_stop_rx.clone();
                 let connect_timeout = config.connect_timeout;
+                let resolver = Arc::clone(&config.resolver);
                 let conn_id = meta.conn_id;
 
                 match resolved {
                     ResolvedOutbound::Direct => {
                         relay_tasks.spawn(async move {
-                            run_direct_udp_relay(conn_id, rx, r_reply_tx, connect_timeout, r_stop_rx).await;
+                            run_direct_udp_relay(
+                                conn_id,
+                                rx,
+                                r_reply_tx,
+                                connect_timeout,
+                                resolver,
+                                r_stop_rx,
+                            )
+                            .await;
                         });
                     }
                     ResolvedOutbound::Socks5(cfg) => {
                         relay_tasks.spawn(async move {
-                            run_socks5_udp_relay(conn_id, cfg, rx, r_reply_tx, connect_timeout, r_stop_rx).await;
+                            run_socks5_udp_relay(
+                                conn_id,
+                                cfg,
+                                rx,
+                                r_reply_tx,
+                                connect_timeout,
+                                resolver,
+                                r_stop_rx,
+                            )
+                            .await;
                         });
                     }
                     ResolvedOutbound::Trojan(cfg) => {
                         relay_tasks.spawn(async move {
-                            run_trojan_udp_relay(conn_id, cfg, target, rx, r_reply_tx, connect_timeout, r_stop_rx).await;
+                            run_trojan_udp_relay(
+                                conn_id,
+                                cfg,
+                                target,
+                                rx,
+                                r_reply_tx,
+                                connect_timeout,
+                                resolver,
+                                r_stop_rx,
+                            )
+                            .await;
                         });
                     }
                     ResolvedOutbound::Reject => continue,
@@ -353,6 +385,7 @@ async fn run_direct_udp_relay(
     mut rx: mpsc::Receiver<(TargetAddr, Vec<u8>)>,
     reply_tx: mpsc::Sender<(TargetAddr, Vec<u8>)>,
     connect_timeout: Duration,
+    resolver: Arc<Resolver>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let mut sock_v4: Option<UdpSocket> = None;
@@ -375,7 +408,14 @@ async fn run_direct_udp_relay(
                 let Some((target, payload)) = maybe_pkt else {
                     break;
                 };
-                let dest_addr = match resolve_udp_target(&target, connect_timeout).await {
+                let dest_addr = match resolve_udp_target_with_resolver(
+                    &target,
+                    connect_timeout,
+                    &resolver,
+                    ResolvePurpose::DirectTarget,
+                )
+                .await
+                {
                     Ok(addr) => addr,
                     Err(e) => {
                         debug!(conn_id, target = %target, error = %e, "direct UDP target resolution failed");
@@ -457,9 +497,12 @@ async fn run_socks5_udp_relay(
     mut rx: mpsc::Receiver<(TargetAddr, Vec<u8>)>,
     reply_tx: mpsc::Sender<(TargetAddr, Vec<u8>)>,
     connect_timeout: Duration,
+    resolver: Arc<Resolver>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
-    let mut assoc = match Socks5Dialer::associate_udp(&cfg, connect_timeout).await {
+    let mut assoc = match Socks5Dialer::associate_udp_with_resolver(&cfg, connect_timeout, resolver)
+        .await
+    {
         Ok(a) => a,
         Err(e) => {
             warn!(conn_id, server = %cfg.server, error = %e, "upstream SOCKS5 UDP ASSOCIATE failed");
@@ -546,6 +589,7 @@ async fn run_socks5_udp_relay(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_trojan_udp_relay(
     conn_id: u64,
     cfg: TrojanOutboundConfig,
@@ -553,12 +597,20 @@ async fn run_trojan_udp_relay(
     mut rx: mpsc::Receiver<(TargetAddr, Vec<u8>)>,
     reply_tx: mpsc::Sender<(TargetAddr, Vec<u8>)>,
     connect_timeout: Duration,
+    resolver: Arc<Resolver>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let handshake_target = match &first_target.host {
         TargetHost::Domain(_) | TargetHost::Ip(_) => first_target,
     };
-    let tls_stream = match TrojanDialer::dial_udp(&cfg, &handshake_target, connect_timeout).await {
+    let tls_stream = match TrojanDialer::dial_udp_with_resolver(
+        &cfg,
+        &handshake_target,
+        connect_timeout,
+        resolver,
+    )
+    .await
+    {
         Ok(s) => s,
         Err(e) => {
             warn!(conn_id, server = %cfg.server, error = %e, "upstream Trojan UDP dial failed");

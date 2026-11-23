@@ -16,8 +16,8 @@ use tracing::{debug, error, info, warn};
 use yachiyo_core::{
     ConnMetadata, ConnectionGuard, ConnectionTracker, DEFAULT_MAX_UDP_SESSIONS,
     DEFAULT_UDP_IDLE_TIMEOUT, DiagnosticsTracker, InboundKind, Network, OutboundRegistry,
-    OutboundStream, Policy, ResolvedOutbound, RuleSet, Socks5Dialer, TargetAddr, TrojanDialer,
-    copy_bidirectional_with_idle_timeout, dial_direct,
+    OutboundStream, Policy, ResolvePurpose, ResolvedOutbound, Resolver, RuleSet, Socks5Dialer,
+    TargetAddr, TrojanDialer, copy_bidirectional_with_idle_timeout, dial_direct_with_resolver,
 };
 
 use crate::http::{self, HttpParseError};
@@ -55,6 +55,8 @@ pub struct InboundConfig {
     pub udp_idle_timeout: Duration,
     /// Maximum concurrent upstream UDP relay sessions (1024 default).
     pub max_udp_sessions: usize,
+    /// Independent DNS resolver (defaults to OS system resolver when `dns:` is omitted).
+    pub resolver: Arc<Resolver>,
     /// Ordered rule set for connection policy evaluation.
     pub rules: Arc<RuleSet>,
     /// Named outbound registry (e.g. SOCKS5 upstream nodes).
@@ -74,6 +76,8 @@ pub struct RuntimeSnapshot {
     pub idle_timeout: Duration,
     /// UDP association idle timeout.
     pub udp_idle_timeout: Duration,
+    /// Independent DNS resolver for this snapshot generation.
+    pub resolver: Arc<Resolver>,
     /// Ordered rule set for connection policy evaluation.
     pub rules: Arc<RuleSet>,
     /// Named outbound registry (e.g. SOCKS5 upstream nodes).
@@ -89,6 +93,7 @@ impl From<&InboundConfig> for RuntimeSnapshot {
             connect_timeout: config.connect_timeout,
             idle_timeout: config.idle_timeout,
             udp_idle_timeout: config.udp_idle_timeout,
+            resolver: Arc::clone(&config.resolver),
             rules: Arc::clone(&config.rules),
             outbounds: Arc::clone(&config.outbounds),
             config_generation: config.config_generation,
@@ -107,6 +112,7 @@ impl Default for InboundConfig {
             idle_timeout: Duration::from_secs(300),
             udp_idle_timeout: DEFAULT_UDP_IDLE_TIMEOUT,
             max_udp_sessions: DEFAULT_MAX_UDP_SESSIONS,
+            resolver: Resolver::system_default(),
             rules: Arc::new(RuleSet::default_direct()),
             outbounds: Arc::new(OutboundRegistry::new()),
             config_generation: 0,
@@ -527,7 +533,10 @@ async fn handle_inbound_connection(
         config.config_generation,
     );
 
-    let rule_match = config.rules.evaluate(&meta.target).await;
+    let rule_match = config
+        .rules
+        .evaluate_with_resolver(&meta.target, &config.resolver)
+        .await;
     info!(
         conn_id = meta.conn_id,
         target = %meta.target,
@@ -563,13 +572,23 @@ async fn handle_inbound_connection(
             }
             return;
         }
-        Policy::Direct => dial_direct(&meta.target, config.connect_timeout)
+        Policy::Direct => dial_direct_with_resolver(
+            &meta.target,
+            config.connect_timeout,
+            Arc::clone(&config.resolver),
+            ResolvePurpose::DirectTarget,
+        )
+        .await
+        .map(OutboundStream::from),
+        Policy::Outbound(name) => match config.outbounds.resolve(name) {
+            Ok(ResolvedOutbound::Direct) => dial_direct_with_resolver(
+                &meta.target,
+                config.connect_timeout,
+                Arc::clone(&config.resolver),
+                ResolvePurpose::DirectTarget,
+            )
             .await
             .map(OutboundStream::from),
-        Policy::Outbound(name) => match config.outbounds.resolve(name) {
-            Ok(ResolvedOutbound::Direct) => dial_direct(&meta.target, config.connect_timeout)
-                .await
-                .map(OutboundStream::from),
             Ok(ResolvedOutbound::Reject) => {
                 match protocol {
                     Protocol::Socks5 => {
@@ -582,13 +601,23 @@ async fn handle_inbound_connection(
                 }
                 return;
             }
-            Ok(ResolvedOutbound::Socks5(cfg)) => {
-                Socks5Dialer::dial(&cfg, &meta.target, config.connect_timeout)
-                    .await
-                    .map(OutboundStream::from)
-            }
+            Ok(ResolvedOutbound::Socks5(cfg)) => Socks5Dialer::dial_with_resolver(
+                &cfg,
+                &meta.target,
+                config.connect_timeout,
+                Arc::clone(&config.resolver),
+            )
+            .await
+            .map(OutboundStream::from),
             Ok(ResolvedOutbound::Trojan(cfg)) => {
-                TrojanDialer::dial(&cfg, &meta.target, config.connect_timeout, None).await
+                TrojanDialer::dial_with_resolver(
+                    &cfg,
+                    &meta.target,
+                    config.connect_timeout,
+                    None,
+                    Arc::clone(&config.resolver),
+                )
+                .await
             }
             Err(e) => Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,

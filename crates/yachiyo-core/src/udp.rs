@@ -4,12 +4,14 @@
 
 use std::io::{Error, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::Instant;
 
 use crate::address::{AddressParseError, TargetAddr, TargetHost};
+use crate::resolver::{ResolvePurpose, Resolver};
 
 /// Default idle timeout for a UDP relay association (60 seconds).
 pub const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -296,25 +298,35 @@ pub async fn resolve_udp_target(
     target: &TargetAddr,
     timeout: Duration,
 ) -> Result<SocketAddr, Error> {
+    resolve_udp_target_with_resolver(
+        target,
+        timeout,
+        &Resolver::system_default(),
+        ResolvePurpose::DirectTarget,
+    )
+    .await
+}
+
+/// Resolves a `TargetAddr` to a concrete `SocketAddr` using the supplied [`Resolver`].
+pub async fn resolve_udp_target_with_resolver(
+    target: &TargetAddr,
+    timeout: Duration,
+    resolver: &Arc<Resolver>,
+    purpose: ResolvePurpose,
+) -> Result<SocketAddr, Error> {
     match &target.host {
         TargetHost::Ip(ip) => Ok(SocketAddr::new(*ip, target.port)),
-        TargetHost::Domain(domain) => {
+        TargetHost::Domain(_) => {
             let deadline = Instant::now() + timeout;
-            let host_port = format!("{domain}:{}", target.port);
-            let addrs = tokio::time::timeout_at(deadline, tokio::net::lookup_host(&host_port))
-                .await
-                .map_err(|_| {
-                    Error::new(
-                        ErrorKind::TimedOut,
-                        format!("UDP DNS resolution timed out for {target}"),
-                    )
-                })?
-                .map_err(|e| {
-                    Error::new(
-                        ErrorKind::NotFound,
-                        format!("UDP DNS resolution failed for {target}: {e}"),
-                    )
-                })?;
+            let addrs =
+                tokio::time::timeout_at(deadline, resolver.resolve_socket_addrs(target, purpose))
+                    .await
+                    .map_err(|_| {
+                        Error::new(
+                            ErrorKind::TimedOut,
+                            format!("UDP DNS resolution timed out for {target}"),
+                        )
+                    })??;
 
             // Prefer IPv4 if available when dual-stack records exist, falling back to first resolved IP.
             let mut first = None;

@@ -12,6 +12,7 @@ pub mod diagnostics;
 pub mod forward;
 pub mod group;
 pub mod outbound;
+pub mod resolver;
 pub mod rule;
 pub mod socks5_outbound;
 pub mod trojan;
@@ -33,9 +34,15 @@ pub use group::{
     DEFAULT_HEALTH_CHECK_INTERVAL, DEFAULT_HEALTH_CHECK_TIMEOUT, DEFAULT_HEALTH_CHECK_URL,
     DEFAULT_URL_TEST_TOLERANCE, FallbackGroup, NodeHealth, NodeHealthReport, OutboundRegistry,
     OutboundResolveError, OutboundTarget, ProbeError, ResolvedOutbound, SelectorGroup,
-    UrlTestGroup, parse_http_probe_url, probe_candidate, probe_leaf,
+    UrlTestGroup, parse_http_probe_url, probe_candidate, probe_candidate_with_resolver, probe_leaf,
+    probe_leaf_with_resolver,
 };
-pub use outbound::{DirectDialer, dial_direct};
+pub use outbound::{DirectDialer, dial_direct, dial_direct_with_resolver};
+pub use resolver::{
+    DEFAULT_DNS_CACHE_SIZE, DEFAULT_DNS_MAX_TTL, DEFAULT_DNS_NEGATIVE_TTL, DEFAULT_DNS_TIMEOUT,
+    DnsConfig, DnsConfigError, DnsStatsSnapshot, DnsUpstream, MAX_DNS_MESSAGE_BYTES, RecordType,
+    ResolvePurpose, Resolver, build_dns_query,
+};
 pub use rule::{IpCidr, Policy, Rule, RuleError, RuleMatch, RuleSet};
 pub use socks5_outbound::{Socks5Auth, Socks5Dialer, Socks5OutboundConfig, Socks5UdpAssociation};
 pub use trojan::{
@@ -48,5 +55,5 @@ pub use udp::{
     DEFAULT_MAX_UDP_SESSIONS, DEFAULT_UDP_IDLE_TIMEOUT, MAX_UDP_PACKET_SIZE, MAX_UDP_PAYLOAD_SIZE,
     Socks5UdpPacket, UdpCodecError, decode_socks5_udp_packet, decode_wire_target,
     encode_socks5_udp_packet, encode_trojan_udp_packet, encode_wire_target, read_trojan_udp_packet,
-    read_wire_target, resolve_udp_target,
+    read_wire_target, resolve_udp_target, resolve_udp_target_with_resolver,
 };

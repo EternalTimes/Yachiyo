@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
-use yachiyo_core::{Config, ConfigError, DiagnosticsTracker, OutboundRegistry};
+use yachiyo_core::{Config, ConfigError, DiagnosticsTracker, OutboundRegistry, Resolver};
 use yachiyo_inbound::RuntimeSnapshot;
 
 use crate::args::RuntimeConfig;
@@ -97,6 +97,7 @@ pub fn reload_from_file(
         connect_timeout: cfg.timeouts.connect,
         idle_timeout: cfg.timeouts.idle,
         udp_idle_timeout: cfg.timeouts.udp_idle,
+        resolver: Arc::new(Resolver::new(cfg.dns)),
         rules: Arc::new(cfg.rules),
         outbounds: Arc::new(cfg.outbounds),
         config_generation: next_generation,
@@ -143,10 +144,11 @@ impl Drop for HealthCheckGuard {
 /// Spawns health-check tasks for `outbounds` scoped to both `shutdown_rx` and the returned [`HealthCheckGuard`].
 pub fn spawn_generation_health_checks(
     outbounds: &Arc<OutboundRegistry>,
+    resolver: &Arc<Resolver>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> HealthCheckGuard {
     let (hc_tx, hc_rx) = watch::channel(*shutdown_rx.borrow());
-    let handles = outbounds.spawn_health_checks(hc_rx);
+    let handles = outbounds.spawn_health_checks_with_resolver(hc_rx, Arc::clone(resolver));
     if handles.is_empty() {
         return HealthCheckGuard {
             stop_tx: None,
@@ -211,10 +213,14 @@ pub fn spawn_sighup_reloader(
                     match reload_from_file(&config_path, &baseline, &snapshot_tx) {
                         Ok(generation) => {
                             diagnostics.set_config_generation(generation);
-                            let current_outbounds = Arc::clone(&snapshot_tx.borrow().outbounds);
+                            let (current_outbounds, current_resolver) = {
+                                let snap = snapshot_tx.borrow();
+                                (Arc::clone(&snap.outbounds), Arc::clone(&snap.resolver))
+                            };
                             drop(active_hc_guard);
                             active_hc_guard = spawn_generation_health_checks(
                                 &current_outbounds,
+                                &current_resolver,
                                 shutdown_rx.clone(),
                             );
                             info!(
@@ -296,6 +302,7 @@ mod tests {
             connect_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(300),
             udp_idle_timeout: yachiyo_core::DEFAULT_UDP_IDLE_TIMEOUT,
+            resolver: Resolver::system_default(),
             rules: Arc::new(RuleSet::default_direct()),
             outbounds: Arc::new(Default::default()),
             config_generation: 1,
@@ -408,7 +415,8 @@ rules:
 
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let outbounds_arc = Arc::new(cfg.outbounds);
-        let guard = spawn_generation_health_checks(&outbounds_arc, shutdown_rx);
+        let resolver_arc = Arc::new(Resolver::new(cfg.dns));
+        let guard = spawn_generation_health_checks(&outbounds_arc, &resolver_arc, shutdown_rx);
         assert_eq!(guard.handles.len(), 1);
 
         // Stopping/dropping the generation guard must terminate its health-check loop cleanly

@@ -5,6 +5,7 @@
 use std::fmt;
 use std::io::{Error, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -13,6 +14,7 @@ use tokio::time::Instant;
 
 use crate::address::{TargetAddr, TargetHost};
 use crate::outbound::DirectDialer;
+use crate::resolver::{ResolvePurpose, Resolver};
 use crate::udp::encode_wire_target;
 
 const SOCKS5_VERSION: u8 = 0x05;
@@ -77,11 +79,21 @@ impl Socks5Dialer {
         target: &TargetAddr,
         connect_timeout: Duration,
     ) -> Result<TcpStream, Error> {
+        Self::dial_with_resolver(cfg, target, connect_timeout, Resolver::system_default()).await
+    }
+
+    /// Same as [`Self::dial`], resolving `cfg.server` with [`ResolvePurpose::Bootstrap`].
+    pub async fn dial_with_resolver(
+        cfg: &Socks5OutboundConfig,
+        target: &TargetAddr,
+        connect_timeout: Duration,
+        resolver: Arc<Resolver>,
+    ) -> Result<TcpStream, Error> {
         let deadline = Instant::now() + connect_timeout;
 
         match tokio::time::timeout_at(
             deadline,
-            Self::request_inner(cfg, CMD_CONNECT, target, deadline),
+            Self::request_inner(cfg, CMD_CONNECT, target, deadline, resolver),
         )
         .await
         {
@@ -109,12 +121,21 @@ impl Socks5Dialer {
         cfg: &Socks5OutboundConfig,
         connect_timeout: Duration,
     ) -> Result<Socks5UdpAssociation, Error> {
+        Self::associate_udp_with_resolver(cfg, connect_timeout, Resolver::system_default()).await
+    }
+
+    /// Same as [`Self::associate_udp`], resolving `cfg.server` with [`ResolvePurpose::Bootstrap`].
+    pub async fn associate_udp_with_resolver(
+        cfg: &Socks5OutboundConfig,
+        connect_timeout: Duration,
+        resolver: Arc<Resolver>,
+    ) -> Result<Socks5UdpAssociation, Error> {
         let deadline = Instant::now() + connect_timeout;
         let wildcard = TargetAddr::from_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 
         match tokio::time::timeout_at(
             deadline,
-            Self::request_inner(cfg, CMD_UDP_ASSOCIATE, &wildcard, deadline),
+            Self::request_inner(cfg, CMD_UDP_ASSOCIATE, &wildcard, deadline, resolver),
         )
         .await
         {
@@ -163,9 +184,13 @@ impl Socks5Dialer {
         cmd: u8,
         target: &TargetAddr,
         deadline: Instant,
+        resolver: Arc<Resolver>,
     ) -> Result<(TcpStream, TargetAddr), Error> {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let mut stream = DirectDialer::new(remaining).dial(&cfg.server).await?;
+        let mut stream = DirectDialer::new(remaining)
+            .with_resolver(resolver, ResolvePurpose::Bootstrap)
+            .dial(&cfg.server)
+            .await?;
 
         // 1. Method negotiation
         let offered_method = match &cfg.auth {

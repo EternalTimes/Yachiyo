@@ -6,10 +6,10 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
-use tokio::net::lookup_host;
 use tracing::debug;
 
 use crate::address::{TargetAddr, TargetHost};
+use crate::resolver::{ResolvePurpose, Resolver};
 
 /// Routing action selected by a rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,13 +340,23 @@ impl RuleSet {
         &self.rules
     }
 
-    /// Evaluates rules in declaration order and returns the first match.
+    /// Evaluates rules in declaration order and returns the first match using the default system resolver.
+    pub async fn evaluate(&self, target: &TargetAddr) -> RuleMatch {
+        let default_resolver = Resolver::default();
+        self.evaluate_with_resolver(target, &default_resolver).await
+    }
+
+    /// Evaluates rules in declaration order and returns the first match using `resolver`.
     ///
-    /// System DNS resolution is only invoked if an `IP-CIDR` rule without `no-resolve`
+    /// DNS resolution is only invoked if an `IP-CIDR` rule without `no-resolve`
     /// is reached while evaluating a domain target. Resolved IPs are cached for the
     /// remainder of this evaluation call; failures to resolve simply skip IP matching
     /// and fall through to subsequent rules (ultimately `MATCH`).
-    pub async fn evaluate(&self, target: &TargetAddr) -> RuleMatch {
+    pub async fn evaluate_with_resolver(
+        &self,
+        target: &TargetAddr,
+        resolver: &Resolver,
+    ) -> RuleMatch {
         let mut resolved_ips: Option<Vec<IpAddr>> = None;
         let mut dns_resolved = false;
 
@@ -398,14 +408,16 @@ impl RuleSet {
                             Some(ips) => ips,
                             None => {
                                 dns_resolved = true;
-                                let looked_up = match lookup_host((dom.as_str(), target.port)).await
+                                let looked_up = match resolver
+                                    .resolve_ips(dom, ResolvePurpose::RuleEvaluation)
+                                    .await
                                 {
-                                    Ok(addrs) => addrs.map(|sa| sa.ip()).collect(),
+                                    Ok(ips) => ips,
                                     Err(err) => {
                                         debug!(
                                             target = %target,
                                             error = %err,
-                                            "system DNS lookup during IP-CIDR rule evaluation failed; skipping IP-CIDR match"
+                                            "DNS lookup during IP-CIDR rule evaluation failed; skipping IP-CIDR match"
                                         );
                                         Vec::new()
                                     }

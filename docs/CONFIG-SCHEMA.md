@@ -21,6 +21,7 @@
 | `timeouts` | object | 否 | `10 / 10 / 300 / 60 / 5` 秒 | 超时配置 |
 | `limits` | object | 否 | `max_connections: 1024`, `max_udp_sessions: 1024` | 资源与并发限制 |
 | `logging` | object | 否 | `level: "info"` | 日志级别配置 |
+| `dns` | object | 否 | 省略时沿用系统解析器 | 独立 DNS 解析策略（M3.2，真实 IP 模式） |
 | `outbounds` | `Map<string, object>` | 否 | `{}` | 命名出站节点定义（键为策略名） |
 | `rules` | `Vec<string>` | 是 | — | 顺序规则列表，末尾必须为 `MATCH,<POLICY>` |
 
@@ -52,6 +53,22 @@
 ### `logging`
 
 - `level`（默认 `"info"`）：tracing 日志过滤指令；所有级别均严格遵守零载荷日志策略（不输出应用数据载荷）。
+
+### `dns`（M3.2 独立 DNS 解析器）
+
+省略 `dns` 段时默认保持系统解析器行为；配置 `dns` 后默认 `enable: true`：
+- `enable`（可选，`bool`，默认 `true`）：是否启用独立 DNS 解析器。
+- `mode`（可选，`string`，默认 `"real-ip"`）：当前仅支持 `"real-ip"`；`fake-ip` 按 `D09` 延后并在配置校验阶段显式拒绝。
+- `nameservers`（启用时必填，`Vec<string>`）：主解析服务器列表，支持 `udp://ip[:port]`（或裸 `ip[:port]`）、`tcp://ip[:port]`、`tls://host[:853]`（DoT）、`https://host[:443][/dns-query]`（DoH）及显式 `"system"`。
+- `fallback`（可选，`Vec<string>`）：显式备用 DNS 服务器列表；仅当主解析器全部返回传输错误或 `SERVFAIL`/`REFUSED` 时触发，**不会**在未配置 `"system"` 时静默退回系统解析器。
+- `bootstrap`（可选，`Vec<string>`）：仅限基于 IP 的 `udp://`/`tcp://`（或 `"system"`），专用于解析代理节点域名（SOCKS5/Trojan）与域名型 DoT/DoH 服务器自身域名，严禁形成解析环路；当 `nameservers`/`fallback` 含域名型 DoT/DoH 时必须配置 `bootstrap`。
+- `timeout_secs`（可选，`u64`，默认 `5`，必须 `> 0`）：单次上游 DNS 查询超时秒数。
+- `cache_size`（可选，`usize`，默认 `4096`，必须 `> 0`）：有界缓存最大条目数。
+- `min_ttl_secs` / `max_ttl_secs`（可选，`u64`，默认 `0` / `86400`）：正缓存 TTL 裁剪区间（`max_ttl_secs >= min_ttl_secs`）。
+- `negative_ttl_secs`（可选，`u64`，默认 `60`）：`NXDOMAIN` / `NODATA` 负缓存时长（`0` 表示关闭负缓存）。
+- `prefer_ipv4`（可选，`bool`，默认 `true`）：`A` / `AAAA` 双栈并发解析后的首选顺序。
+- `ca_cert`（可选，`string`）：DoT/DoH 自定义受信任 CA 证书路径（PEM/DER，上限 2 MiB）。
+- `skip_cert_verify`（可选，`bool`，默认 `false`）：是否跳过 DoT/DoH TLS 证书校验（默认严格校验）。
 
 ### `outbounds`（YAC-008 & M2）
 
@@ -114,7 +131,7 @@
 ### 配置快照重载（`SIGHUP`，M2）
 
 使用 `--config` 启动时，向进程发送 `SIGHUP` 会触发原子快照重载：
-- 可热重载字段：`timeouts.handshake_secs`、`timeouts.connect_secs`、`timeouts.idle_secs`、`timeouts.udp_idle_secs`、`outbounds`、`rules`。重载成功后新连接/新 UDP 会话立即使用新快照（`config_generation` 递增），已建立连接继续使用其接入时捕获的旧快照完成。
+- 可热重载字段：`timeouts.handshake_secs`、`timeouts.connect_secs`、`timeouts.idle_secs`、`timeouts.udp_idle_secs`、`dns`、`outbounds`、`rules`。重载成功后新连接/新 UDP 会话立即使用新快照（`config_generation` 递增），已建立连接继续使用其接入时捕获的旧快照完成。
 - 需重启字段：`listeners`（监听地址）、`limits.max_connections` 与 `limits.max_udp_sessions`。若这些字段发生变化或新配置解析/语义校验失败，本次重载会被拒绝并记录错误日志，**当前运行中的快照保持不变**。`logging.level` 变更同样需要重启才能生效，重载时会记录告警并保留当前日志级别。
 
 ### 状态查询与诊断 IPC（M2.1）

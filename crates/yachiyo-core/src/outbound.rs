@@ -4,17 +4,21 @@
 
 use std::io::{Error, ErrorKind};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
 use crate::address::{TargetAddr, TargetHost};
+use crate::resolver::{ResolvePurpose, Resolver};
 
-/// Outbound direct TCP dialer supporting system DNS resolution and sequential multi-IP fallback.
+/// Outbound direct TCP dialer supporting system or independent DNS resolution and sequential multi-IP fallback.
 #[derive(Debug, Clone)]
 pub struct DirectDialer {
     connect_timeout: Duration,
     per_ip_timeout: Option<Duration>,
+    resolver: Arc<Resolver>,
+    purpose: ResolvePurpose,
 }
 
 impl Default for DirectDialer {
@@ -32,7 +36,16 @@ impl DirectDialer {
         Self {
             connect_timeout,
             per_ip_timeout: None,
+            resolver: Resolver::system_default(),
+            purpose: ResolvePurpose::DirectTarget,
         }
+    }
+
+    /// Attach an explicit [`Resolver`] and [`ResolvePurpose`] to this dialer.
+    pub fn with_resolver(mut self, resolver: Arc<Resolver>, purpose: ResolvePurpose) -> Self {
+        self.resolver = resolver;
+        self.purpose = purpose;
+        self
     }
 
     /// Set an optional timeout cap for each individual IP candidate attempt.
@@ -82,18 +95,22 @@ impl DirectDialer {
                 let addr = SocketAddr::new(*ip, target.port);
                 self.dial_single(addr, deadline, target).await
             }
-            TargetHost::Domain(domain) => {
-                let host_port = format!("{}:{}", domain, target.port);
-                tracing::debug!(target = %target, "resolving domain via system DNS");
+            TargetHost::Domain(_) => {
+                tracing::debug!(
+                    target = %target,
+                    purpose = ?self.purpose,
+                    "resolving domain via configured resolver"
+                );
 
-                let candidates: Vec<SocketAddr> = match tokio::net::lookup_host(&host_port).await {
-                    Ok(iter) => iter.collect(),
+                let candidates: Vec<SocketAddr> = match self
+                    .resolver
+                    .resolve_socket_addrs(target, self.purpose)
+                    .await
+                {
+                    Ok(addrs) => addrs,
                     Err(e) => {
-                        tracing::warn!(target = %target, error = %e, "system DNS lookup failed");
-                        return Err(Error::new(
-                            ErrorKind::NotFound,
-                            format!("DNS resolution failed for {target}: {e}"),
-                        ));
+                        tracing::warn!(target = %target, error = %e, "DNS lookup failed");
+                        return Err(e);
                     }
                 };
 
@@ -198,6 +215,19 @@ impl DirectDialer {
 /// Dial target address directly with specified timeout.
 pub async fn dial_direct(target: &TargetAddr, timeout: Duration) -> Result<TcpStream, Error> {
     DirectDialer::new(timeout).dial(target).await
+}
+
+/// Dial target address directly using the specified [`Resolver`] and [`ResolvePurpose`].
+pub async fn dial_direct_with_resolver(
+    target: &TargetAddr,
+    timeout: Duration,
+    resolver: Arc<Resolver>,
+    purpose: ResolvePurpose,
+) -> Result<TcpStream, Error> {
+    DirectDialer::new(timeout)
+        .with_resolver(resolver, purpose)
+        .dial(target)
+        .await
 }
 
 /// Normalize OS connect error into specific `ErrorKind`.

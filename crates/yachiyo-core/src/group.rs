@@ -20,6 +20,7 @@ use tracing::debug;
 use crate::address::TargetAddr;
 use crate::forward::OutboundStream;
 use crate::outbound::DirectDialer;
+use crate::resolver::{ResolvePurpose, Resolver};
 use crate::socks5_outbound::{Socks5Dialer, Socks5OutboundConfig};
 use crate::trojan::{TrojanDialer, TrojanOutboundConfig};
 
@@ -532,6 +533,15 @@ impl OutboundRegistry {
         self: &Arc<Self>,
         shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) -> Vec<tokio::task::JoinHandle<()>> {
+        self.spawn_health_checks_with_resolver(shutdown_rx, Resolver::system_default())
+    }
+
+    /// Spawns background health check tasks using `resolver` for DNS lookups.
+    pub fn spawn_health_checks_with_resolver(
+        self: &Arc<Self>,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        resolver: Arc<Resolver>,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
         let mut handles = Vec::new();
 
         for target in self.entries.values() {
@@ -539,6 +549,7 @@ impl OutboundRegistry {
                 OutboundTarget::UrlTest(group) => {
                     let registry = Arc::clone(self);
                     let group = Arc::clone(group);
+                    let resolver = Arc::clone(&resolver);
                     let mut rx = shutdown_rx.clone();
                     let handle = tokio::spawn(async move {
                         loop {
@@ -546,11 +557,12 @@ impl OutboundRegistry {
                                 break;
                             }
                             for candidate in &group.candidates {
-                                let res = probe_candidate(
+                                let res = probe_candidate_with_resolver(
                                     &registry,
                                     candidate,
                                     &group.url,
                                     group.timeout,
+                                    Arc::clone(&resolver),
                                 )
                                 .await;
                                 match &res {
@@ -585,6 +597,7 @@ impl OutboundRegistry {
                 OutboundTarget::Fallback(group) => {
                     let registry = Arc::clone(self);
                     let group = Arc::clone(group);
+                    let resolver = Arc::clone(&resolver);
                     let mut rx = shutdown_rx.clone();
                     let handle = tokio::spawn(async move {
                         loop {
@@ -592,11 +605,12 @@ impl OutboundRegistry {
                                 break;
                             }
                             for candidate in &group.candidates {
-                                let res = probe_candidate(
+                                let res = probe_candidate_with_resolver(
                                     &registry,
                                     candidate,
                                     &group.url,
                                     group.timeout,
+                                    Arc::clone(&resolver),
                                 )
                                 .await;
                                 match &res {
@@ -864,21 +878,46 @@ pub async fn probe_leaf(
     path: &str,
     timeout: Duration,
 ) -> Result<Duration, ProbeError> {
+    probe_leaf_with_resolver(
+        leaf,
+        target_addr,
+        host_header,
+        path,
+        timeout,
+        Resolver::system_default(),
+    )
+    .await
+}
+
+/// Probes a concrete [`ResolvedOutbound`] leaf using `resolver` for DNS lookups.
+pub async fn probe_leaf_with_resolver(
+    leaf: &ResolvedOutbound,
+    target_addr: &TargetAddr,
+    host_header: &str,
+    path: &str,
+    timeout: Duration,
+    resolver: Arc<Resolver>,
+) -> Result<Duration, ProbeError> {
     let start = Instant::now();
 
     let mut stream: OutboundStream = match leaf {
         ResolvedOutbound::Direct => DirectDialer::new(timeout)
+            .with_resolver(resolver, ResolvePurpose::HealthCheck)
             .dial(target_addr)
             .await
             .map(OutboundStream::from)
             .map_err(ProbeError::Io)?,
-        ResolvedOutbound::Socks5(cfg) => Socks5Dialer::dial(cfg, target_addr, timeout)
-            .await
-            .map(OutboundStream::from)
-            .map_err(ProbeError::Io)?,
-        ResolvedOutbound::Trojan(cfg) => TrojanDialer::dial(cfg, target_addr, timeout, None)
-            .await
-            .map_err(ProbeError::Io)?,
+        ResolvedOutbound::Socks5(cfg) => {
+            Socks5Dialer::dial_with_resolver(cfg, target_addr, timeout, resolver)
+                .await
+                .map(OutboundStream::from)
+                .map_err(ProbeError::Io)?
+        }
+        ResolvedOutbound::Trojan(cfg) => {
+            TrojanDialer::dial_with_resolver(cfg, target_addr, timeout, None, resolver)
+                .await
+                .map_err(ProbeError::Io)?
+        }
         ResolvedOutbound::Reject => return Err(ProbeError::Rejected),
     };
 
@@ -934,6 +973,24 @@ pub async fn probe_candidate(
     url: &str,
     timeout: Duration,
 ) -> Result<Duration, ProbeError> {
+    probe_candidate_with_resolver(
+        registry,
+        candidate,
+        url,
+        timeout,
+        Resolver::system_default(),
+    )
+    .await
+}
+
+/// Executes a health check probe for a named candidate within `registry` using `resolver`.
+pub async fn probe_candidate_with_resolver(
+    registry: &OutboundRegistry,
+    candidate: &str,
+    url: &str,
+    timeout: Duration,
+    resolver: Arc<Resolver>,
+) -> Result<Duration, ProbeError> {
     let (host, port, path) = parse_http_probe_url(url)?;
     let target_addr: TargetAddr = format!("{host}:{port}")
         .parse()
@@ -949,7 +1006,7 @@ pub async fn probe_candidate(
         format!("{host}:{port}")
     };
 
-    probe_leaf(&leaf, &target_addr, &host_header, &path, timeout).await
+    probe_leaf_with_resolver(&leaf, &target_addr, &host_header, &path, timeout, resolver).await
 }
 
 #[cfg(test)]

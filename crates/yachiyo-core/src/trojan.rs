@@ -19,6 +19,7 @@ use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 use crate::address::{TargetAddr, TargetHost};
 use crate::forward::OutboundStream;
 use crate::outbound::DirectDialer;
+use crate::resolver::{ResolvePurpose, Resolver};
 
 // ============================================================================
 // 1. Pure Rust SHA-224 (FIPS PUB 180-4 standard)
@@ -587,6 +588,7 @@ impl TrojanDialer {
         target: &TargetAddr,
         connect_timeout: Duration,
         initial_data: Option<&[u8]>,
+        resolver: Arc<Resolver>,
     ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, std::io::Error> {
         let deadline = Instant::now() + connect_timeout;
 
@@ -611,7 +613,7 @@ impl TrojanDialer {
             },
         };
 
-        // 2. TCP connect via DirectDialer with remaining budget
+        // 2. TCP connect via DirectDialer using isolated Bootstrap resolver
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(std::io::Error::new(
@@ -619,7 +621,10 @@ impl TrojanDialer {
                 format!("connect timeout exceeded before dialing {}", cfg.server),
             ));
         }
-        let tcp_stream = DirectDialer::new(remaining).dial(&cfg.server).await?;
+        let tcp_stream = DirectDialer::new(remaining)
+            .with_resolver(resolver, ResolvePurpose::Bootstrap)
+            .dial(&cfg.server)
+            .await?;
 
         // 3. TLS Handshake
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -684,12 +689,31 @@ impl TrojanDialer {
         connect_timeout: Duration,
         initial_data: Option<&[u8]>,
     ) -> Result<OutboundStream, std::io::Error> {
+        Self::dial_with_resolver(
+            cfg,
+            target,
+            connect_timeout,
+            initial_data,
+            Resolver::system_default(),
+        )
+        .await
+    }
+
+    /// Same as [`Self::dial`], resolving `cfg.server` with [`ResolvePurpose::Bootstrap`].
+    pub async fn dial_with_resolver(
+        cfg: &TrojanOutboundConfig,
+        target: &TargetAddr,
+        connect_timeout: Duration,
+        initial_data: Option<&[u8]>,
+        resolver: Arc<Resolver>,
+    ) -> Result<OutboundStream, std::io::Error> {
         let tls_stream = Self::connect_tls_with_header(
             cfg,
             TROJAN_CMD_CONNECT,
             target,
             connect_timeout,
             initial_data,
+            resolver,
         )
         .await?;
         Ok(OutboundStream::Tls(Box::new(tls_stream)))
@@ -701,12 +725,29 @@ impl TrojanDialer {
         initial_target: &TargetAddr,
         connect_timeout: Duration,
     ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, std::io::Error> {
+        Self::dial_udp_with_resolver(
+            cfg,
+            initial_target,
+            connect_timeout,
+            Resolver::system_default(),
+        )
+        .await
+    }
+
+    /// Same as [`Self::dial_udp`], resolving `cfg.server` with [`ResolvePurpose::Bootstrap`].
+    pub async fn dial_udp_with_resolver(
+        cfg: &TrojanOutboundConfig,
+        initial_target: &TargetAddr,
+        connect_timeout: Duration,
+        resolver: Arc<Resolver>,
+    ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, std::io::Error> {
         Self::connect_tls_with_header(
             cfg,
             TROJAN_CMD_UDP_ASSOCIATE,
             initial_target,
             connect_timeout,
             None,
+            resolver,
         )
         .await
     }
