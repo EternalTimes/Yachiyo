@@ -68,6 +68,10 @@ path = "tier13_shadowsocks.rs"
 name = "tier14_vless_ws_pq"
 path = "tier14_vless_ws_pq.rs"
 
+[[test]]
+name = "tier15_reality"
+path = "tier15_reality.rs"
+
 [dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "process", "macros"] }
 libc = { version = "0.2", optional = false }

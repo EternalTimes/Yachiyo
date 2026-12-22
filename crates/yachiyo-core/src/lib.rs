@@ -14,6 +14,7 @@ pub mod group;
 pub mod http_outbound;
 pub mod outbound;
 pub mod pq;
+pub mod reality;
 pub mod resolver;
 pub mod rule;
 pub mod shadowsocks;
@@ -46,6 +47,7 @@ pub use group::{
 pub use http_outbound::{HttpAuth, HttpDialer, HttpOutboundConfig, encode_base64};
 pub use outbound::{DirectDialer, dial_direct, dial_direct_with_resolver};
 pub use pq::X25519MLKEM768;
+pub use reality::{RealityConfig, RealityStream, x25519};
 pub use resolver::{
     DEFAULT_DNS_CACHE_SIZE, DEFAULT_DNS_MAX_TTL, DEFAULT_DNS_NEGATIVE_TTL, DEFAULT_DNS_TIMEOUT,
     DnsConfig, DnsConfigError, DnsStatsSnapshot, DnsUpstream, MAX_DNS_MESSAGE_BYTES, RecordType,

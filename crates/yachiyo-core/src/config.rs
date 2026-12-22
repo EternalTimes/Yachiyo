@@ -15,6 +15,7 @@ use crate::group::{
     parse_http_probe_url,
 };
 use crate::http_outbound::{HttpAuth, HttpOutboundConfig};
+use crate::reality::RealityConfig;
 use crate::resolver::{
     DEFAULT_DNS_CACHE_SIZE, DEFAULT_DNS_MAX_TTL, DEFAULT_DNS_NEGATIVE_TTL, DEFAULT_DNS_TIMEOUT,
     DnsConfig, DnsConfigError,
@@ -181,6 +182,14 @@ fn default_dns_prefer_ipv4() -> bool {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRealityConfig {
+    public_key: String,
+    #[serde(default)]
+    short_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 enum RawTransportConfig {
     Ws {
@@ -250,6 +259,8 @@ enum RawOutboundConfig {
         allow_tls12: bool,
         #[serde(default)]
         transport: Option<RawTransportConfig>,
+        #[serde(default)]
+        reality: Option<RawRealityConfig>,
     },
     Selector {
         outbounds: Vec<String>,
@@ -913,6 +924,7 @@ impl Config {
                     skip_cert_verify,
                     allow_tls12,
                     transport,
+                    reality,
                 } => {
                     let server_addr: TargetAddr =
                         server.parse().map_err(|e| ConfigError::InvalidOutbound {
@@ -939,6 +951,31 @@ impl Config {
                             });
                         }
                     }
+                    let parsed_reality = match reality {
+                        Some(raw_r) => {
+                            if sni.is_none() {
+                                return Err(ConfigError::InvalidOutbound {
+                                    name,
+                                    reason: "VLESS REALITY requires an explicit 'sni' field"
+                                        .to_string(),
+                                });
+                            }
+                            if ca_cert.is_some() || skip_cert_verify || allow_tls12 {
+                                return Err(ConfigError::InvalidOutbound {
+                                    name,
+                                    reason: "VLESS REALITY cannot be combined with ca_cert, skip_cert_verify, or allow_tls12".to_string(),
+                                });
+                            }
+                            Some(
+                                RealityConfig::parse(&raw_r.public_key, raw_r.short_id.as_deref())
+                                    .map_err(|reason| ConfigError::InvalidOutbound {
+                                        name: name.clone(),
+                                        reason,
+                                    })?,
+                            )
+                        }
+                        None => None,
+                    };
                     let ws = match transport {
                         Some(RawTransportConfig::Ws {
                             path,
@@ -1006,6 +1043,7 @@ impl Config {
                             skip_cert_verify,
                             allow_tls12,
                             ws,
+                            reality: parsed_reality,
                             tls_config,
                         }),
                     );
