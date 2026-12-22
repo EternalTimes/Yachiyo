@@ -17,6 +17,7 @@ pub mod pq;
 pub mod reality;
 pub mod resolver;
 pub mod rule;
+pub mod ruleset;
 pub mod shadowsocks;
 pub mod socks5_outbound;
 pub mod tls;
@@ -53,7 +54,15 @@ pub use resolver::{
     DnsConfig, DnsConfigError, DnsStatsSnapshot, DnsUpstream, MAX_DNS_MESSAGE_BYTES, RecordType,
     ResolvePurpose, Resolver, build_dns_query,
 };
-pub use rule::{IpCidr, Policy, PortRange, Rule, RuleError, RuleEvalContext, RuleMatch, RuleSet};
+pub use rule::{
+    IpCidr, Policy, PortRange, Rule, RuleError, RuleEvalContext, RuleMatch, RuleMatcher, RuleSet,
+};
+pub use ruleset::{
+    CompiledRuleSet, DEFAULT_RULE_PROVIDER_INTERVAL, DEFAULT_RULE_PROVIDER_TIMEOUT, DomainTrie,
+    IpCidrSet, MAX_RULE_PROVIDER_BYTES, MAX_RULE_PROVIDER_ENTRIES, RuleProviderBehavior,
+    RuleProviderEntry, RuleProviderFormat, RuleProviderRegistry, RuleProviderSource,
+    load_local_rule_provider_file, parse_https_provider_url, parse_rule_provider_payload,
+};
 pub use shadowsocks::{
     ShadowsocksCipher, ShadowsocksDialer, ShadowsocksOutboundConfig, ShadowsocksStream,
     ShadowsocksUdpSession, decode_shadowsocks_udp_packet, encode_shadowsocks_udp_packet,

@@ -135,9 +135,14 @@ pub async fn run() -> ExitCode {
         }
     });
 
-    // 9. Spawn background health checks scoped to active config generation
-    let initial_hc_guard =
-        reload::spawn_generation_health_checks(&outbounds, &resolver, shutdown_rx.clone());
+    // 9. Spawn background health checks & HTTPS rule-provider refresh scoped to active config generation
+    let rule_providers = Arc::clone(snapshot_tx.borrow().rules.providers());
+    let initial_hc_guard = reload::spawn_generation_background_tasks(
+        &outbounds,
+        &rule_providers,
+        &resolver,
+        shutdown_rx.clone(),
+    );
 
     // 10. Spawn SIGHUP config reloader (when --config is provided) and inbound accept loops
     let _cli_mode_hc_guard = {

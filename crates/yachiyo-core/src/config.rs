@@ -21,6 +21,11 @@ use crate::resolver::{
     DnsConfig, DnsConfigError,
 };
 use crate::rule::{Policy, Rule, RuleError, RuleSet};
+use crate::ruleset::{
+    CompiledRuleSet, DEFAULT_RULE_PROVIDER_INTERVAL, DEFAULT_RULE_PROVIDER_TIMEOUT,
+    RuleProviderBehavior, RuleProviderEntry, RuleProviderFormat, RuleProviderRegistry,
+    RuleProviderSource, load_local_rule_provider_file, parse_https_provider_url,
+};
 use crate::shadowsocks::{ShadowsocksCipher, ShadowsocksOutboundConfig};
 use crate::socks5_outbound::{Socks5Auth, Socks5OutboundConfig};
 use crate::transport_ws::WsTransportConfig;
@@ -103,6 +108,12 @@ pub enum ConfigError {
     #[error("rule at index {index} references undefined outbound '{name}'")]
     UnknownOutboundReference { index: usize, name: String },
 
+    #[error("invalid rule_provider '{name}': {reason}")]
+    InvalidRuleProvider { name: String, reason: String },
+
+    #[error("rule at index {index} references undefined rule_provider '{name}'")]
+    UnknownRuleProviderReference { index: usize, name: String },
+
     #[error("invalid dns configuration: {0}")]
     InvalidDns(#[from] DnsConfigError),
 }
@@ -123,7 +134,48 @@ struct RawConfig {
     dns: Option<RawDnsConfig>,
     #[serde(default)]
     outbounds: BTreeMap<String, RawOutboundConfig>,
+    #[serde(default)]
+    rule_providers: BTreeMap<String, RawRuleProviderConfig>,
     rules: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+enum RawRuleProviderConfig {
+    File {
+        behavior: String,
+        #[serde(default = "default_rule_provider_format")]
+        format: String,
+        path: String,
+    },
+    Http {
+        behavior: String,
+        #[serde(default = "default_rule_provider_format")]
+        format: String,
+        url: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default = "default_rule_provider_interval_secs")]
+        interval_secs: u64,
+        #[serde(default = "default_rule_provider_timeout_secs")]
+        timeout_secs: u64,
+        #[serde(default)]
+        ca_cert: Option<String>,
+        #[serde(default)]
+        skip_cert_verify: bool,
+    },
+}
+
+fn default_rule_provider_format() -> String {
+    "text".to_string()
+}
+
+fn default_rule_provider_interval_secs() -> u64 {
+    DEFAULT_RULE_PROVIDER_INTERVAL.as_secs()
+}
+
+fn default_rule_provider_timeout_secs() -> u64 {
+    DEFAULT_RULE_PROVIDER_TIMEOUT.as_secs()
 }
 
 #[derive(Debug, Deserialize)]
@@ -1132,6 +1184,155 @@ impl Config {
             }
         }
 
+        // 5. Build and validate rule_providers
+        let mut rule_providers = RuleProviderRegistry::new();
+        for (pname, raw_rp) in raw.rule_providers {
+            if pname.is_empty()
+                || !pname
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err(ConfigError::InvalidRuleProvider {
+                    name: pname,
+                    reason: "rule_provider name must consist of ASCII alphanumeric, '-' or '_'"
+                        .to_string(),
+                });
+            }
+            let parse_behavior = |b: &str| -> Result<RuleProviderBehavior, ConfigError> {
+                match b.trim().to_ascii_lowercase().as_str() {
+                    "domain" => Ok(RuleProviderBehavior::Domain),
+                    "ipcidr" => Ok(RuleProviderBehavior::IpCidr),
+                    "classical" => Ok(RuleProviderBehavior::Classical),
+                    other => Err(ConfigError::InvalidRuleProvider {
+                        name: pname.clone(),
+                        reason: format!(
+                            "unsupported behavior '{other}' (expected domain, ipcidr, or classical)"
+                        ),
+                    }),
+                }
+            };
+            let parse_format = |f: &str| -> Result<RuleProviderFormat, ConfigError> {
+                match f.trim().to_ascii_lowercase().as_str() {
+                    "text" => Ok(RuleProviderFormat::Text),
+                    "yaml" => Ok(RuleProviderFormat::Yaml),
+                    other => Err(ConfigError::InvalidRuleProvider {
+                        name: pname.clone(),
+                        reason: format!("unsupported format '{other}' (expected text or yaml)"),
+                    }),
+                }
+            };
+
+            match raw_rp {
+                RawRuleProviderConfig::File {
+                    behavior,
+                    format,
+                    path,
+                } => {
+                    let beh = parse_behavior(&behavior)?;
+                    let fmt = parse_format(&format)?;
+                    if path.is_empty() {
+                        return Err(ConfigError::InvalidRuleProvider {
+                            name: pname,
+                            reason: "path cannot be empty".to_string(),
+                        });
+                    }
+                    let path_buf = PathBuf::from(&path);
+                    let compiled =
+                        load_local_rule_provider_file(&path_buf, beh, fmt).map_err(|reason| {
+                            ConfigError::InvalidRuleProvider {
+                                name: pname.clone(),
+                                reason,
+                            }
+                        })?;
+                    rule_providers.insert(RuleProviderEntry::new(
+                        pname,
+                        beh,
+                        fmt,
+                        RuleProviderSource::File { path: path_buf },
+                        compiled,
+                    ));
+                }
+                RawRuleProviderConfig::Http {
+                    behavior,
+                    format,
+                    url,
+                    path,
+                    interval_secs,
+                    timeout_secs,
+                    ca_cert,
+                    skip_cert_verify,
+                } => {
+                    let beh = parse_behavior(&behavior)?;
+                    let fmt = parse_format(&format)?;
+                    parse_https_provider_url(&url).map_err(|reason| {
+                        ConfigError::InvalidRuleProvider {
+                            name: pname.clone(),
+                            reason,
+                        }
+                    })?;
+                    if interval_secs == 0 || timeout_secs == 0 {
+                        return Err(ConfigError::InvalidRuleProvider {
+                            name: pname,
+                            reason: "interval_secs and timeout_secs must be greater than 0"
+                                .to_string(),
+                        });
+                    }
+                    let custom_ca_certs = match ca_cert {
+                        Some(p_str) => {
+                            if p_str.is_empty() {
+                                return Err(ConfigError::InvalidRuleProvider {
+                                    name: pname,
+                                    reason: "ca_cert cannot be empty if specified".to_string(),
+                                });
+                            }
+                            let p = PathBuf::from(&p_str);
+                            crate::trojan::load_ca_certs_from_file(&p).map_err(|e| {
+                                ConfigError::InvalidRuleProvider {
+                                    name: pname.clone(),
+                                    reason: format!(
+                                        "failed to load ca_cert '{}': {e}",
+                                        p.display()
+                                    ),
+                                }
+                            })?
+                        }
+                        None => Vec::new(),
+                    };
+                    let tls_config = crate::tls::build_tls_client_config_with_options(
+                        &["http/1.1".to_string()],
+                        skip_cert_verify,
+                        false,
+                        &custom_ca_certs,
+                    )
+                    .map_err(|e| ConfigError::InvalidRuleProvider {
+                        name: pname.clone(),
+                        reason: format!("failed to build TLS config: {e}"),
+                    })?;
+                    let cache_path = path.filter(|s| !s.is_empty()).map(PathBuf::from);
+                    let initial = match &cache_path {
+                        Some(cp) if cp.is_file() => {
+                            load_local_rule_provider_file(cp, beh, fmt).unwrap_or_default()
+                        }
+                        _ => CompiledRuleSet::default(),
+                    };
+                    rule_providers.insert(RuleProviderEntry::new(
+                        pname,
+                        beh,
+                        fmt,
+                        RuleProviderSource::Http {
+                            url,
+                            cache_path,
+                            interval: Duration::from_secs(interval_secs),
+                            timeout: Duration::from_secs(timeout_secs),
+                            tls_config,
+                        },
+                        initial,
+                    ));
+                }
+            }
+        }
+        let rule_providers = std::sync::Arc::new(rule_providers);
+
         let mut parsed_rules = Vec::with_capacity(raw.rules.len());
         for (index, line) in raw.rules.iter().enumerate() {
             let rule =
@@ -1144,9 +1345,16 @@ impl Config {
                     });
                 }
             }
+            let mut ref_providers = Vec::new();
+            rule.referenced_providers(&mut ref_providers);
+            for prov in ref_providers {
+                if !rule_providers.contains(&prov) {
+                    return Err(ConfigError::UnknownRuleProviderReference { index, name: prov });
+                }
+            }
             parsed_rules.push(rule);
         }
-        let rules = RuleSet::new(parsed_rules)?;
+        let rules = RuleSet::with_providers(parsed_rules, rule_providers)?;
 
         let dns = match raw.dns {
             Some(raw_dns) => DnsConfig::build_with_tls_options(
