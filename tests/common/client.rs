@@ -348,19 +348,42 @@ pub async fn http_connect_with_pipeline(
             .await
             .map_err(|e| format!("Write HTTP pipelined request failed: {}", e))?;
 
-        let (status_code, _headers, unconsumed) = read_http_response(&mut stream).await?;
+        // Read the HTTP CONNECT response header byte-by-byte until `\r\n\r\n` so we never
+        // over-read legitimate echoed tunnel payload bytes that the upstream target may have
+        // already sent immediately after the proxy forwarded the pipelined payload.
+        let mut header_buf = Vec::with_capacity(128);
+        let mut byte = [0u8; 1];
+        loop {
+            let n = stream
+                .read(&mut byte)
+                .await
+                .map_err(|e| format!("Read HTTP response failed: {}", e))?;
+            if n == 0 {
+                return Err("Unexpected EOF while reading HTTP CONNECT response".to_string());
+            }
+            header_buf.push(byte[0]);
+            if header_buf.ends_with(b"\r\n\r\n") {
+                break;
+            }
+            if header_buf.len() > 8192 {
+                return Err("HTTP CONNECT response header exceeded 8KB".to_string());
+            }
+        }
+
+        let headers_str = String::from_utf8_lossy(&header_buf).to_string();
+        let status_line = headers_str
+            .lines()
+            .next()
+            .ok_or_else(|| "Empty HTTP response".to_string())?;
+        let status_code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .ok_or_else(|| format!("Malformed HTTP status line: {}", status_line))?
+            .parse()
+            .map_err(|_| format!("Invalid HTTP status code in: {}", status_line))?;
 
         if status_code != 200 {
             return Err(format!("HTTP CONNECT rejected with status {}", status_code));
-        }
-
-        // unconsumed should be empty because we pipelined outbound data towards the target,
-        // not data coming back from proxy itself before 200 OK.
-        if !unconsumed.is_empty() {
-            return Err(format!(
-                "Unexpected trailing bytes from proxy: {} bytes",
-                unconsumed.len()
-            ));
         }
 
         Ok(stream)
