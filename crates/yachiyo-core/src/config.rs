@@ -20,6 +20,7 @@ use crate::resolver::{
     DnsConfig, DnsConfigError,
 };
 use crate::rule::{Policy, Rule, RuleError, RuleSet};
+use crate::shadowsocks::{ShadowsocksCipher, ShadowsocksOutboundConfig};
 use crate::socks5_outbound::{Socks5Auth, Socks5OutboundConfig};
 
 /// Supported native configuration schema version.
@@ -207,6 +208,11 @@ enum RawOutboundConfig {
         skip_cert_verify: bool,
         #[serde(default)]
         allow_tls12: bool,
+    },
+    Shadowsocks {
+        server: String,
+        cipher: String,
+        password: String,
     },
     Selector {
         outbounds: Vec<String>,
@@ -525,7 +531,8 @@ impl Config {
             let candidates = match raw_out {
                 RawOutboundConfig::Socks5 { .. }
                 | RawOutboundConfig::Http { .. }
-                | RawOutboundConfig::Trojan { .. } => {
+                | RawOutboundConfig::Trojan { .. }
+                | RawOutboundConfig::Shadowsocks { .. } => {
                     continue;
                 }
                 RawOutboundConfig::Selector { outbounds, .. }
@@ -815,6 +822,30 @@ impl Config {
                             tls_config,
                         }),
                     );
+                }
+                RawOutboundConfig::Shadowsocks {
+                    server,
+                    cipher,
+                    password,
+                } => {
+                    let server_addr: TargetAddr =
+                        server.parse().map_err(|e| ConfigError::InvalidOutbound {
+                            name: name.clone(),
+                            reason: format!("invalid server address '{server}': {e}"),
+                        })?;
+                    let parsed_cipher: ShadowsocksCipher =
+                        cipher
+                            .parse()
+                            .map_err(|reason| ConfigError::InvalidOutbound {
+                                name: name.clone(),
+                                reason,
+                            })?;
+                    let cfg = ShadowsocksOutboundConfig::new(server_addr, parsed_cipher, &password)
+                        .map_err(|reason| ConfigError::InvalidOutbound {
+                            name: name.clone(),
+                            reason,
+                        })?;
+                    outbounds.insert(name, OutboundTarget::Shadowsocks(cfg));
                 }
                 RawOutboundConfig::Selector {
                     outbounds: candidates,
@@ -1546,5 +1577,50 @@ rules:
             Config::from_yaml_str(zero_udp_sessions),
             Err(ConfigError::ZeroMaxUdpSessions)
         ));
+    }
+
+    #[test]
+    fn test_shadowsocks_outbound_config_validation() {
+        let valid_yaml = r#"
+schema_version: 1
+outbounds:
+  ss_aead:
+    type: shadowsocks
+    server: 192.0.2.1:8388
+    cipher: aes-256-gcm
+    password: dummy-ss-password
+  ss_2022:
+    type: shadowsocks
+    server: 192.0.2.2:8388
+    cipher: 2022-blake3-aes-128-gcm
+    password: AAAAAAAAAAAAAAAAAAAAAA==
+rules:
+  - DOMAIN-SUFFIX,example.com,ss_aead
+  - MATCH,ss_2022
+"#;
+        let cfg = Config::from_yaml_str(valid_yaml).unwrap();
+        match cfg.outbounds.resolve("ss_aead").unwrap() {
+            ResolvedOutbound::Shadowsocks(ss) => {
+                assert_eq!(ss.cipher, ShadowsocksCipher::Aes256Gcm);
+            }
+            other => panic!("expected Shadowsocks outbound, got {other:?}"),
+        }
+        match cfg.outbounds.resolve("ss_2022").unwrap() {
+            ResolvedOutbound::Shadowsocks(ss) => {
+                assert_eq!(ss.cipher, ShadowsocksCipher::Blake3Aes128Gcm2022);
+            }
+            other => panic!("expected Shadowsocks 2022 outbound, got {other:?}"),
+        }
+
+        for weak in ["rc4-md5", "aes-256-cfb", "aes-128-ctr", "none"] {
+            let weak_yaml = format!(
+                "schema_version: 1\noutbounds:\n  ss_bad:\n    type: shadowsocks\n    server: 192.0.2.1:8388\n    cipher: {weak}\n    password: dummy\nrules:\n  - MATCH,ss_bad\n"
+            );
+            let err = Config::from_yaml_str(&weak_yaml).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidOutbound { .. }),
+                "expected weak cipher {weak} to fail validation, got {err:?}"
+            );
+        }
     }
 }

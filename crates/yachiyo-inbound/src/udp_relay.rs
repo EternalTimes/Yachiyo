@@ -20,8 +20,9 @@ use tracing::{debug, info, warn};
 
 use yachiyo_core::{
     ConnMetadata, ConnectionGuard, ConnectionTracker, DiagnosticsTracker, MAX_UDP_PACKET_SIZE,
-    Network, Policy, ResolvePurpose, ResolvedOutbound, Resolver, RuleEvalContext, Socks5Auth,
-    Socks5Dialer, Socks5OutboundConfig, TargetAddr, TargetHost, TrojanDialer, TrojanOutboundConfig,
+    Network, Policy, ResolvePurpose, ResolvedOutbound, Resolver, RuleEvalContext,
+    ShadowsocksCipher, ShadowsocksOutboundConfig, ShadowsocksUdpSession, Socks5Auth, Socks5Dialer,
+    Socks5OutboundConfig, TargetAddr, TargetHost, TrojanDialer, TrojanOutboundConfig,
     decode_socks5_udp_packet, encode_socks5_udp_packet, encode_trojan_udp_packet,
     read_trojan_udp_packet, resolve_udp_target_with_resolver,
 };
@@ -40,6 +41,10 @@ enum RelayKey {
     Trojan {
         server: TargetAddr,
         sni: Option<String>,
+    },
+    Shadowsocks {
+        server: TargetAddr,
+        cipher: ShadowsocksCipher,
     },
 }
 
@@ -250,6 +255,10 @@ pub async fn run_udp_association(
                         server: cfg.server.clone(),
                         sni: cfg.sni.clone(),
                     },
+                    ResolvedOutbound::Shadowsocks(cfg) => RelayKey::Shadowsocks {
+                        server: cfg.server.clone(),
+                        cipher: cfg.cipher,
+                    },
                 };
 
                 let (target, payload) = if let Some(existing) = relays.get(&relay_key) {
@@ -331,6 +340,20 @@ pub async fn run_udp_association(
                                 conn_id,
                                 cfg,
                                 target,
+                                rx,
+                                r_reply_tx,
+                                connect_timeout,
+                                resolver,
+                                r_stop_rx,
+                            )
+                            .await;
+                        });
+                    }
+                    ResolvedOutbound::Shadowsocks(cfg) => {
+                        relay_tasks.spawn(async move {
+                            run_shadowsocks_udp_relay(
+                                conn_id,
+                                cfg,
                                 rx,
                                 r_reply_tx,
                                 connect_timeout,
@@ -687,4 +710,59 @@ async fn run_trojan_udp_relay(
     }
 
     let _ = tls_wr.shutdown().await;
+}
+
+async fn run_shadowsocks_udp_relay(
+    conn_id: u64,
+    cfg: ShadowsocksOutboundConfig,
+    mut rx: mpsc::Receiver<(TargetAddr, Vec<u8>)>,
+    reply_tx: mpsc::Sender<(TargetAddr, Vec<u8>)>,
+    connect_timeout: Duration,
+    resolver: Arc<Resolver>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let session = match ShadowsocksUdpSession::connect(cfg.clone(), connect_timeout, resolver).await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            warn!(conn_id, server = %cfg.server, error = %e, "upstream Shadowsocks UDP session setup failed");
+            return;
+        }
+    };
+
+    let mut recv_buf = vec![0u8; MAX_UDP_PACKET_SIZE];
+
+    loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+            }
+            maybe_pkt = rx.recv() => {
+                let Some((target, payload)) = maybe_pkt else {
+                    break;
+                };
+                if let Err(e) = session.send_to(&target, &payload).await {
+                    debug!(conn_id, server = %cfg.server, error = %e, "Shadowsocks UDP send failed");
+                }
+            }
+            recv_res = session.recv_from(&mut recv_buf) => {
+                match recv_res {
+                    Ok((src_target, payload)) => {
+                        if reply_tx.send((src_target, payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        debug!(conn_id, server = %cfg.server, error = %e, "Shadowsocks UDP recv/decrypt failed");
+                    }
+                }
+            }
+        }
+    }
 }

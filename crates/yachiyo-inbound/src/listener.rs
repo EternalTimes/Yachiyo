@@ -17,7 +17,7 @@ use yachiyo_core::{
     ConnMetadata, ConnectionGuard, ConnectionTracker, DEFAULT_MAX_UDP_SESSIONS,
     DEFAULT_UDP_IDLE_TIMEOUT, DiagnosticsTracker, HttpDialer, InboundKind, Network,
     OutboundRegistry, OutboundStream, Policy, ResolvePurpose, ResolvedOutbound, Resolver,
-    RuleEvalContext, RuleSet, Socks5Dialer, TargetAddr, TrojanDialer,
+    RuleEvalContext, RuleSet, ShadowsocksDialer, Socks5Dialer, TargetAddr, TrojanDialer,
     copy_bidirectional_with_idle_timeout, dial_direct_with_resolver,
 };
 
@@ -645,6 +645,15 @@ async fn handle_inbound_connection(
                     &meta.target,
                     config.connect_timeout,
                     None,
+                    Arc::clone(&config.resolver),
+                )
+                .await
+            }
+            Ok(ResolvedOutbound::Shadowsocks(cfg)) => {
+                ShadowsocksDialer::dial_with_resolver(
+                    &cfg,
+                    &meta.target,
+                    config.connect_timeout,
                     Arc::clone(&config.resolver),
                 )
                 .await

@@ -16,6 +16,7 @@ pub mod outbound;
 pub mod pq;
 pub mod resolver;
 pub mod rule;
+pub mod shadowsocks;
 pub mod socks5_outbound;
 pub mod tls;
 pub mod trojan;
@@ -49,6 +50,10 @@ pub use resolver::{
     ResolvePurpose, Resolver, build_dns_query,
 };
 pub use rule::{IpCidr, Policy, PortRange, Rule, RuleError, RuleEvalContext, RuleMatch, RuleSet};
+pub use shadowsocks::{
+    ShadowsocksCipher, ShadowsocksDialer, ShadowsocksOutboundConfig, ShadowsocksStream,
+    ShadowsocksUdpSession, decode_shadowsocks_udp_packet, encode_shadowsocks_udp_packet,
+};
 pub use socks5_outbound::{Socks5Auth, Socks5Dialer, Socks5OutboundConfig, Socks5UdpAssociation};
 pub use tls::{build_tls_client_config_with_options, modern_crypto_provider};
 pub use trojan::{
