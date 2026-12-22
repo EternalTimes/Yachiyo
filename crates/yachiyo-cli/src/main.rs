@@ -27,8 +27,11 @@ pub async fn run() -> ExitCode {
     // 1. Parse command-line arguments via clap
     let args = CliArgs::parse();
 
-    // 2. If a status/diagnostics query command was specified, execute as IPC client and exit
+    // 2. If a subcommand was specified, handle offline commands (import-mihomo) or IPC client queries
     if let Some(query_cmd) = args.query_command() {
+        if let yachiyo_cli::args::QueryCommand::ImportMihomo { input, output } = query_cmd {
+            return run_import_mihomo(&input, output.as_deref(), args.json);
+        }
         let ipc_path = args
             .ipc_path
             .clone()
@@ -208,4 +211,60 @@ pub async fn run() -> ExitCode {
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(std::time::Duration::from_millis(500), ipc_handle).await;
     exit_code
+}
+
+fn run_import_mihomo(
+    input: &std::path::Path,
+    output: Option<&std::path::Path>,
+    json: bool,
+) -> ExitCode {
+    let raw = match std::fs::read_to_string(input) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Error reading Mihomo config '{}': {e}", input.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let translated = match yachiyo_core::translate_mihomo_yaml(&raw) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("Error translating Mihomo config: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Some(out_path) = output {
+        if let Err(e) = std::fs::write(out_path, &translated.native_yaml) {
+            eprintln!(
+                "Error writing translated YAML to '{}': {e}",
+                out_path.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    } else if !json {
+        print!("{}", translated.native_yaml);
+    }
+
+    if json {
+        println!("{}", translated.report.to_json());
+    } else {
+        eprintln!(
+            "Mihomo translation summary: {} proxies, {} groups, {} rule-providers, {} rules ({} warnings, {} unsupported)",
+            translated.report.converted_proxies,
+            translated.report.converted_groups,
+            translated.report.converted_rule_providers,
+            translated.report.converted_rules,
+            translated.report.warnings.len(),
+            translated.report.unsupported.len()
+        );
+        for w in &translated.report.warnings {
+            eprintln!("  [warn] {w}");
+        }
+        for u in &translated.report.unsupported {
+            eprintln!("  [unsupported] {}: {}", u.path, u.reason);
+        }
+    }
+
+    ExitCode::SUCCESS
 }

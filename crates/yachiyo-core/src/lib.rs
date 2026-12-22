@@ -12,6 +12,7 @@ pub mod diagnostics;
 pub mod forward;
 pub mod group;
 pub mod http_outbound;
+pub mod mihomo;
 pub mod outbound;
 pub mod pq;
 pub mod reality;
@@ -46,6 +47,7 @@ pub use group::{
     probe_leaf_with_resolver,
 };
 pub use http_outbound::{HttpAuth, HttpDialer, HttpOutboundConfig, encode_base64};
+pub use mihomo::{TranslationOutput, TranslationReport, UnsupportedItem, translate_mihomo_yaml};
 pub use outbound::{DirectDialer, dial_direct, dial_direct_with_resolver};
 pub use pq::X25519MLKEM768;
 pub use reality::{RealityConfig, RealityStream, x25519};

@@ -240,7 +240,30 @@ pub fn process_ipc_command(
     outbounds: &OutboundRegistry,
 ) -> String {
     let cmd = parse_command_str(raw);
-    let normalized = cmd.trim().to_ascii_uppercase();
+    let trimmed = cmd.trim();
+    let normalized = trimmed.to_ascii_uppercase();
+
+    // Handle `SELECT <group> <target>` (preserving exact case of group & target names)
+    if let Some(rest) = trimmed
+        .strip_prefix("SELECT ")
+        .or_else(|| trimmed.strip_prefix("select "))
+    {
+        let mut parts = rest.split_whitespace();
+        let group = parts.next();
+        let target = parts.next();
+        let extra = parts.next();
+        return match (group, target, extra) {
+            (Some(g), Some(t), None) => match outbounds.select_in_group(g, t) {
+                Ok(selected) => format!(
+                    r#"{{"ok":true,"group":"{}","selected":"{}"}}"#,
+                    escape_json(g),
+                    escape_json(&selected)
+                ),
+                Err(e) => format!(r#"{{"ok":false,"error":"{}"}}"#, escape_json(&e)),
+            },
+            _ => r#"{"ok":false,"error":"usage: SELECT <group> <target>"}"#.to_string(),
+        };
+    }
 
     match normalized.as_str() {
         "STATUS" => diagnostics.runtime_status().to_json(),
@@ -320,6 +343,14 @@ pub async fn run_cli_query(ipc_path: &Path, cmd: QueryCommand, json: bool) -> Ex
         QueryCommand::Connections => "CONNECTIONS",
         QueryCommand::Stats => "STATS",
         QueryCommand::Ping => "PING",
+        QueryCommand::Select { group, target } => {
+            query_string = format!("SELECT {group} {target}");
+            query_string.as_str()
+        }
+        QueryCommand::ImportMihomo { .. } => {
+            eprintln!("Error: import-mihomo is an offline command, not an IPC query");
+            return ExitCode::FAILURE;
+        }
         QueryCommand::Query { target } => {
             query_string = match target.as_deref().unwrap_or("status") {
                 "status" | "STATUS" => "STATUS".to_string(),
@@ -335,12 +366,20 @@ pub async fn run_cli_query(ipc_path: &Path, cmd: QueryCommand, json: bool) -> Ex
 
     match send_command(ipc_path, cmd_str).await {
         Ok(resp) => {
+            let is_err = JsonValue::parse(&resp)
+                .ok()
+                .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+                == Some(false);
             if json {
                 println!("{resp}");
             } else {
                 format_query_output(&cmd, &resp);
             }
-            ExitCode::SUCCESS
+            if is_err {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Err(err) => {
             eprintln!("Error: {err}");
@@ -371,6 +410,12 @@ fn format_query_output(cmd: &QueryCommand, json_str: &str) {
         QueryCommand::Ping => {
             println!("PONG");
         }
+        QueryCommand::Select { .. } => {
+            let group = val.get("group").and_then(|v| v.as_str()).unwrap_or("");
+            let selected = val.get("selected").and_then(|v| v.as_str()).unwrap_or("");
+            println!("Selected '{selected}' in group '{group}'");
+        }
+        QueryCommand::ImportMihomo { .. } => {}
         QueryCommand::Status => {
             let uptime = val.get("uptime_secs").and_then(|v| v.as_u64()).unwrap_or(0);
             let active = val

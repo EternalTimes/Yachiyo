@@ -489,6 +489,20 @@ impl OutboundRegistry {
         self.entries.iter()
     }
 
+    /// Switches the active candidate of a `selector` group at runtime.
+    pub fn select_in_group(&self, group: &str, target: &str) -> Result<String, String> {
+        match self.entries.get(group) {
+            Some(OutboundTarget::Selector(sel)) => {
+                sel.set_selected(target)?;
+                Ok(sel.select())
+            }
+            Some(_) => Err(format!(
+                "outbound '{group}' is not a selector group and cannot be manually switched"
+            )),
+            None => Err(format!("selector group '{group}' not found")),
+        }
+    }
+
     /// Recursively resolves `name` to a concrete leaf dial target.
     pub fn resolve(&self, name: &str) -> Result<ResolvedOutbound, OutboundResolveError> {
         self.resolve_with_chain(name).map(|(leaf, _)| leaf)
