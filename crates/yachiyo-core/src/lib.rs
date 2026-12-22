@@ -11,6 +11,7 @@ pub mod context;
 pub mod diagnostics;
 pub mod forward;
 pub mod group;
+pub mod http_outbound;
 pub mod outbound;
 pub mod resolver;
 pub mod rule;
@@ -37,13 +38,14 @@ pub use group::{
     UrlTestGroup, parse_http_probe_url, probe_candidate, probe_candidate_with_resolver, probe_leaf,
     probe_leaf_with_resolver,
 };
+pub use http_outbound::{HttpAuth, HttpDialer, HttpOutboundConfig, encode_base64};
 pub use outbound::{DirectDialer, dial_direct, dial_direct_with_resolver};
 pub use resolver::{
     DEFAULT_DNS_CACHE_SIZE, DEFAULT_DNS_MAX_TTL, DEFAULT_DNS_NEGATIVE_TTL, DEFAULT_DNS_TIMEOUT,
     DnsConfig, DnsConfigError, DnsStatsSnapshot, DnsUpstream, MAX_DNS_MESSAGE_BYTES, RecordType,
     ResolvePurpose, Resolver, build_dns_query,
 };
-pub use rule::{IpCidr, Policy, Rule, RuleError, RuleMatch, RuleSet};
+pub use rule::{IpCidr, Policy, PortRange, Rule, RuleError, RuleEvalContext, RuleMatch, RuleSet};
 pub use socks5_outbound::{Socks5Auth, Socks5Dialer, Socks5OutboundConfig, Socks5UdpAssociation};
 pub use trojan::{
     SkipServerVerification, TROJAN_CMD_CONNECT, TROJAN_CMD_UDP_ASSOCIATE, TrojanDialer,

@@ -15,12 +15,13 @@ use tracing::{debug, error, info, warn};
 
 use yachiyo_core::{
     ConnMetadata, ConnectionGuard, ConnectionTracker, DEFAULT_MAX_UDP_SESSIONS,
-    DEFAULT_UDP_IDLE_TIMEOUT, DiagnosticsTracker, InboundKind, Network, OutboundRegistry,
-    OutboundStream, Policy, ResolvePurpose, ResolvedOutbound, Resolver, RuleSet, Socks5Dialer,
-    TargetAddr, TrojanDialer, copy_bidirectional_with_idle_timeout, dial_direct_with_resolver,
+    DEFAULT_UDP_IDLE_TIMEOUT, DiagnosticsTracker, HttpDialer, InboundKind, Network,
+    OutboundRegistry, OutboundStream, Policy, ResolvePurpose, ResolvedOutbound, Resolver,
+    RuleEvalContext, RuleSet, Socks5Dialer, TargetAddr, TrojanDialer,
+    copy_bidirectional_with_idle_timeout, dial_direct_with_resolver,
 };
 
-use crate::http::{self, HttpParseError};
+use crate::http::{self, HttpInboundRequest, HttpParseError};
 use crate::sniffer::{self, Protocol, SniffError};
 use crate::socks5::{self, Socks5Command, Socks5Error};
 use crate::udp_relay;
@@ -369,6 +370,7 @@ enum HandshakeOutcome {
         protocol: Protocol,
         target: TargetAddr,
         initial_data: Option<Vec<u8>>,
+        send_connect_reply: bool,
     },
     Socks5UdpAssociate {
         client_hint: TargetAddr,
@@ -404,25 +406,34 @@ async fn perform_handshake(
                     protocol,
                     target: req.target,
                     initial_data: None,
+                    send_connect_reply: true,
                 })),
                 Socks5Command::UdpAssociate => Ok(Some(HandshakeOutcome::Socks5UdpAssociate {
                     client_hint: req.target,
                 })),
             }
         }
-        Protocol::HttpConnect => {
-            let req = http::handshake_and_parse(stream).await?;
-            let initial = if req.pipelined_payload.is_empty() {
-                None
-            } else {
-                Some(req.pipelined_payload)
-            };
-            Ok(Some(HandshakeOutcome::TcpConnect {
+        Protocol::HttpConnect => match http::handshake_and_parse_inbound(stream).await? {
+            HttpInboundRequest::Connect(req) => {
+                let initial = if req.pipelined_payload.is_empty() {
+                    None
+                } else {
+                    Some(req.pipelined_payload)
+                };
+                Ok(Some(HandshakeOutcome::TcpConnect {
+                    protocol,
+                    target: req.target,
+                    initial_data: initial,
+                    send_connect_reply: true,
+                }))
+            }
+            HttpInboundRequest::PlainForward(req) => Ok(Some(HandshakeOutcome::TcpConnect {
                 protocol,
                 target: req.target,
-                initial_data: initial,
-            }))
-        }
+                initial_data: Some(req.forwarded_bytes),
+                send_connect_reply: false,
+            })),
+        },
         Protocol::CleanClose => Ok(None),
     }
 }
@@ -461,12 +472,13 @@ async fn handle_inbound_connection(
         ListenerKind::Http => InboundKind::Http,
     };
 
-    let (protocol, target, initial_data) = match outcome {
+    let (protocol, target, initial_data, send_connect_reply) = match outcome {
         HandshakeOutcome::TcpConnect {
             protocol,
             target,
             initial_data,
-        } => (protocol, target, initial_data),
+            send_connect_reply,
+        } => (protocol, target, initial_data, send_connect_reply),
         HandshakeOutcome::Socks5UdpAssociate { client_hint } => {
             let local_ip = match stream.local_addr() {
                 Ok(addr) => addr.ip(),
@@ -533,9 +545,10 @@ async fn handle_inbound_connection(
         config.config_generation,
     );
 
+    let rule_ctx = RuleEvalContext::new(&meta.target, Network::Tcp, Some(meta.peer_addr));
     let rule_match = config
         .rules
-        .evaluate_with_resolver(&meta.target, &config.resolver)
+        .evaluate_context(&rule_ctx, &config.resolver)
         .await;
     info!(
         conn_id = meta.conn_id,
@@ -550,6 +563,7 @@ async fn handle_inbound_connection(
     let policy_str = match &rule_match.policy {
         Policy::Direct => "DIRECT".to_string(),
         Policy::Reject => "REJECT".to_string(),
+        Policy::RejectDrop => "REJECT-DROP".to_string(),
         Policy::Outbound(name) => name.clone(),
     };
     let _active_guard = diagnostics.register_connection(
@@ -570,6 +584,10 @@ async fn handle_inbound_connection(
                 }
                 Protocol::CleanClose => {}
             }
+            return;
+        }
+        Policy::RejectDrop => {
+            // Silently close without sending any protocol error response.
             return;
         }
         Policy::Direct => dial_direct_with_resolver(
@@ -601,6 +619,9 @@ async fn handle_inbound_connection(
                 }
                 return;
             }
+            Ok(ResolvedOutbound::RejectDrop) => {
+                return;
+            }
             Ok(ResolvedOutbound::Socks5(cfg)) => Socks5Dialer::dial_with_resolver(
                 &cfg,
                 &meta.target,
@@ -609,6 +630,15 @@ async fn handle_inbound_connection(
             )
             .await
             .map(OutboundStream::from),
+            Ok(ResolvedOutbound::Http(cfg)) => {
+                HttpDialer::dial_with_resolver(
+                    &cfg,
+                    &meta.target,
+                    config.connect_timeout,
+                    Arc::clone(&config.resolver),
+                )
+                .await
+            }
             Ok(ResolvedOutbound::Trojan(cfg)) => {
                 TrojanDialer::dial_with_resolver(
                     &cfg,
@@ -644,11 +674,16 @@ async fn handle_inbound_connection(
         }
     };
 
-    // Phase 3: Protocol Success Reply
-    let reply_res = match protocol {
-        Protocol::Socks5 => socks5::send_success_reply(&mut stream).await,
-        Protocol::HttpConnect => http::send_success_reply(&mut stream).await,
-        Protocol::CleanClose => Ok(()),
+    // Phase 3: Protocol Success Reply (skipped for plain HTTP forwarding, which streams
+    // the rewritten origin-form request directly to the upstream server)
+    let reply_res = if send_connect_reply {
+        match protocol {
+            Protocol::Socks5 => socks5::send_success_reply(&mut stream).await,
+            Protocol::HttpConnect => http::send_success_reply(&mut stream).await,
+            Protocol::CleanClose => Ok(()),
+        }
+    } else {
+        Ok(())
     };
 
     if let Err(e) = reply_res {

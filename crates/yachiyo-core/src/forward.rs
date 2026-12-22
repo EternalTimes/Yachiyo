@@ -19,10 +19,32 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Default directional transfer buffer size (8 KB).
 pub const DEFAULT_BUFFER_SIZE: usize = 8192;
 
-/// Bidirectional stream abstraction unifying raw TCP and TLS streams.
+/// Bidirectional stream abstraction unifying raw TCP, TLS, and prefixed streams.
 pub enum OutboundStream {
     Tcp(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Prefixed {
+        inner: Box<OutboundStream>,
+        prefix: Vec<u8>,
+        pos: usize,
+    },
+}
+
+impl OutboundStream {
+    /// Prepends unconsumed read bytes (e.g. pipelined bytes read after an upstream
+    /// HTTP CONNECT response header) ahead of `inner`.
+    pub fn with_prefix(inner: impl Into<Self>, prefix: Vec<u8>) -> Self {
+        let inner = inner.into();
+        if prefix.is_empty() {
+            inner
+        } else {
+            Self::Prefixed {
+                inner: Box::new(inner),
+                prefix,
+                pos: 0,
+            }
+        }
+    }
 }
 
 impl fmt::Debug for OutboundStream {
@@ -30,6 +52,11 @@ impl fmt::Debug for OutboundStream {
         match self {
             Self::Tcp(s) => f.debug_tuple("Tcp").field(s).finish(),
             Self::Tls(_) => f.debug_tuple("Tls").finish(),
+            Self::Prefixed { inner, prefix, pos } => f
+                .debug_struct("Prefixed")
+                .field("inner", inner)
+                .field("remaining_prefix_bytes", &prefix.len().saturating_sub(*pos))
+                .finish(),
         }
     }
 }
@@ -55,6 +82,21 @@ impl AsyncRead for OutboundStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
             Self::Tls(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Prefixed { inner, prefix, pos } => {
+                if *pos < prefix.len() {
+                    let available = &prefix[*pos..];
+                    let to_copy = available.len().min(buf.remaining());
+                    buf.put_slice(&available[..to_copy]);
+                    *pos += to_copy;
+                    if *pos == prefix.len() {
+                        prefix.clear();
+                        prefix.shrink_to_fit();
+                        *pos = 0;
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Pin::new(inner.as_mut()).poll_read(cx, buf)
+            }
         }
     }
 }
@@ -68,6 +110,7 @@ impl AsyncWrite for OutboundStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
             Self::Tls(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Prefixed { inner, .. } => Pin::new(inner.as_mut()).poll_write(cx, buf),
         }
     }
 
@@ -75,6 +118,7 @@ impl AsyncWrite for OutboundStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_flush(cx),
             Self::Tls(s) => Pin::new(s).poll_flush(cx),
+            Self::Prefixed { inner, .. } => Pin::new(inner.as_mut()).poll_flush(cx),
         }
     }
 
@@ -82,6 +126,7 @@ impl AsyncWrite for OutboundStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             Self::Tls(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Prefixed { inner, .. } => Pin::new(inner.as_mut()).poll_shutdown(cx),
         }
     }
 }

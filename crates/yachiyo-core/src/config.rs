@@ -14,6 +14,7 @@ use crate::group::{
     FallbackGroup, OutboundRegistry, OutboundTarget, SelectorGroup, UrlTestGroup,
     parse_http_probe_url,
 };
+use crate::http_outbound::{HttpAuth, HttpOutboundConfig};
 use crate::resolver::{
     DEFAULT_DNS_CACHE_SIZE, DEFAULT_DNS_MAX_TTL, DEFAULT_DNS_NEGATIVE_TTL, DEFAULT_DNS_TIMEOUT,
     DnsConfig, DnsConfigError,
@@ -178,6 +179,13 @@ fn default_dns_prefer_ipv4() -> bool {
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 enum RawOutboundConfig {
     Socks5 {
+        server: String,
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+    },
+    Http {
         server: String,
         #[serde(default)]
         username: Option<String>,
@@ -488,7 +496,10 @@ impl Config {
         // 1. Pre-validate outbound names
         let all_outbound_names: HashSet<String> = raw.outbounds.keys().cloned().collect();
         for name in &all_outbound_names {
-            if name.eq_ignore_ascii_case("DIRECT") || name.eq_ignore_ascii_case("REJECT") {
+            if name.eq_ignore_ascii_case("DIRECT")
+                || name.eq_ignore_ascii_case("REJECT")
+                || name.eq_ignore_ascii_case("REJECT-DROP")
+            {
                 return Err(ConfigError::ReservedOutboundName { name: name.clone() });
             }
             if name.is_empty()
@@ -508,7 +519,9 @@ impl Config {
         let mut group_graph: HashMap<String, Vec<String>> = HashMap::new();
         for (name, raw_out) in &raw.outbounds {
             let candidates = match raw_out {
-                RawOutboundConfig::Socks5 { .. } | RawOutboundConfig::Trojan { .. } => {
+                RawOutboundConfig::Socks5 { .. }
+                | RawOutboundConfig::Http { .. }
+                | RawOutboundConfig::Trojan { .. } => {
                     continue;
                 }
                 RawOutboundConfig::Selector { outbounds, .. }
@@ -531,7 +544,10 @@ impl Config {
                         reason: "group cannot reference itself".to_string(),
                     });
                 }
-                if target.eq_ignore_ascii_case("DIRECT") || target.eq_ignore_ascii_case("REJECT") {
+                if target.eq_ignore_ascii_case("DIRECT")
+                    || target.eq_ignore_ascii_case("REJECT")
+                    || target.eq_ignore_ascii_case("REJECT-DROP")
+                {
                     continue;
                 }
                 if !all_outbound_names.contains(target) {
@@ -644,6 +660,64 @@ impl Config {
                     outbounds.insert(
                         name,
                         OutboundTarget::Socks5(Socks5OutboundConfig {
+                            server: server_addr,
+                            auth,
+                        }),
+                    );
+                }
+                RawOutboundConfig::Http {
+                    server,
+                    username,
+                    password,
+                } => {
+                    let server_addr: TargetAddr =
+                        server.parse().map_err(|e| ConfigError::InvalidOutbound {
+                            name: name.clone(),
+                            reason: format!("invalid server address '{server}': {e}"),
+                        })?;
+                    if server_addr.port == 0 {
+                        return Err(ConfigError::InvalidOutbound {
+                            name,
+                            reason: "server port cannot be 0".to_string(),
+                        });
+                    }
+                    let auth = match (username, password) {
+                        (None, None) => HttpAuth::None,
+                        (Some(u), Some(p)) => {
+                            if u.is_empty() || p.is_empty() {
+                                return Err(ConfigError::InvalidOutbound {
+                                    name,
+                                    reason: "HTTP proxy username and password cannot be empty"
+                                        .to_string(),
+                                });
+                            }
+                            if u.contains(':')
+                                || u.contains('\r')
+                                || u.contains('\n')
+                                || p.contains('\r')
+                                || p.contains('\n')
+                            {
+                                return Err(ConfigError::InvalidOutbound {
+                                    name,
+                                    reason: "HTTP proxy credentials cannot contain CR/LF (and username cannot contain ':')".to_string(),
+                                });
+                            }
+                            HttpAuth::Basic {
+                                username: u,
+                                password: p,
+                            }
+                        }
+                        _ => {
+                            return Err(ConfigError::InvalidOutbound {
+                                name,
+                                reason: "username and password must both be specified together"
+                                    .to_string(),
+                            });
+                        }
+                    };
+                    outbounds.insert(
+                        name,
+                        OutboundTarget::Http(HttpOutboundConfig {
                             server: server_addr,
                             auth,
                         }),

@@ -31,11 +31,41 @@ pub const RESPONSE_431: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\r
 pub const RESPONSE_502: &[u8] = b"HTTP/1.1 502 Bad Gateway\r\n\r\n";
 pub const RESPONSE_504: &[u8] = b"HTTP/1.1 504 Gateway Timeout\r\n\r\n";
 
-/// Supported HTTP versions for CONNECT requests.
+/// Supported HTTP versions for CONNECT and plain HTTP proxy requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpVersion {
     Http10,
     Http11,
+}
+
+impl HttpVersion {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Http10 => "HTTP/1.0",
+            Self::Http11 => "HTTP/1.1",
+        }
+    }
+}
+
+/// Parsed plain HTTP proxy forwarding request (non-CONNECT absolute-URI request).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpPlainRequest {
+    /// HTTP method (e.g. `GET`, `POST`, `PUT`, `DELETE`, `HEAD`, `OPTIONS`, `PATCH`).
+    pub method: String,
+    /// Destination server address parsed from the absolute-form `http://` request URI.
+    pub target: TargetAddr,
+    /// HTTP version specified in request line.
+    pub version: HttpVersion,
+    /// Origin-form rewritten HTTP request head (with hop-by-hop proxy headers stripped)
+    /// concatenated with any already-received body prefix bytes.
+    pub forwarded_bytes: Vec<u8>,
+}
+
+/// Unified inbound HTTP proxy request parsed from the HTTP / mixed listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpInboundRequest {
+    Connect(HttpConnectRequest),
+    PlainForward(HttpPlainRequest),
 }
 
 /// Parsed HTTP CONNECT request metadata and residual payload.
@@ -208,6 +238,310 @@ pub fn parse_http_connect_request(buf: &[u8]) -> Result<HttpConnectRequest, Http
         version,
         pipelined_payload,
     })
+}
+
+fn is_plain_forward_method(method: &str) -> bool {
+    matches!(
+        method,
+        "GET" | "POST" | "PUT" | "DELETE" | "HEAD" | "OPTIONS" | "PATCH"
+    )
+}
+
+fn parse_http_proxy_uri(uri: &str) -> Result<(TargetAddr, String, String), HttpParseError> {
+    if uri.len() < 7 || !uri[..7].eq_ignore_ascii_case("http://") {
+        return Err(HttpParseError::BadRequest(format!(
+            "unsupported plain HTTP proxy URI scheme: '{uri}'"
+        )));
+    }
+    let rest = &uri[7..];
+    if rest.is_empty() || rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(HttpParseError::InvalidAuthority(uri.to_string()));
+    }
+
+    let split_idx = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..split_idx];
+    let raw_path = &rest[split_idx..];
+
+    if authority.is_empty() || authority.contains('@') {
+        return Err(HttpParseError::InvalidAuthority(format!(
+            "invalid authority in proxy URI '{uri}'"
+        )));
+    }
+
+    // Parse authority with default port 80 when omitted.
+    let target: TargetAddr = if authority.starts_with('[') {
+        let closing = authority.find(']').ok_or_else(|| {
+            HttpParseError::InvalidAuthority(format!("unclosed IPv6 bracket in '{authority}'"))
+        })?;
+        let tail = &authority[closing + 1..];
+        if tail.is_empty() {
+            format!("{authority}:80")
+                .parse()
+                .map_err(|e: yachiyo_core::AddressParseError| {
+                    HttpParseError::InvalidAuthority(e.to_string())
+                })?
+        } else {
+            authority
+                .parse()
+                .map_err(|e: yachiyo_core::AddressParseError| {
+                    HttpParseError::InvalidAuthority(e.to_string())
+                })?
+        }
+    } else if authority.contains(':') {
+        authority
+            .parse()
+            .map_err(|e: yachiyo_core::AddressParseError| {
+                HttpParseError::InvalidAuthority(e.to_string())
+            })?
+    } else {
+        format!("{authority}:80")
+            .parse()
+            .map_err(|e: yachiyo_core::AddressParseError| {
+                HttpParseError::InvalidAuthority(e.to_string())
+            })?
+    };
+
+    if target.port == 0 {
+        return Err(HttpParseError::InvalidAuthority(
+            "port 0 is not permitted".to_string(),
+        ));
+    }
+
+    // Strip any fragment component if present; ensure origin-form begins with '/'.
+    let raw_path = raw_path.split('#').next().unwrap_or("");
+    let origin_target = if raw_path.is_empty() {
+        "/".to_string()
+    } else if raw_path.starts_with('/') {
+        raw_path.to_string()
+    } else {
+        format!("/{raw_path}")
+    };
+
+    let host_header = if target.port == 80 {
+        match &target.host {
+            yachiyo_core::TargetHost::Ip(std::net::IpAddr::V6(v6)) => format!("[{v6}]"),
+            other => other.to_string(),
+        }
+    } else {
+        target.to_string()
+    };
+
+    Ok((target, origin_target, host_header))
+}
+
+/// Parses an inbound HTTP proxy request supporting both `CONNECT` tunnels and RFC 9112
+/// absolute-URI plain HTTP forwarding (`GET`/`POST`/`PUT`/`DELETE`/`HEAD`/`OPTIONS`/`PATCH`).
+///
+/// Origin-form requests (e.g. `GET / HTTP/1.1`) without an `http://` proxy URI return
+/// [`HttpParseError::MethodNotAllowed`] (`405`), preserving strict proxy boundary semantics.
+pub fn parse_http_inbound_request(buf: &[u8]) -> Result<HttpInboundRequest, HttpParseError> {
+    let (delim_start, delim_len) = match find_header_delimiter(buf) {
+        Some(delim) => delim,
+        None => {
+            if buf.len() >= MAX_HEADER_SIZE {
+                return Err(HttpParseError::HeaderTooLarge);
+            }
+            return Err(HttpParseError::PrematureEof);
+        }
+    };
+
+    if delim_start > MAX_HEADER_SIZE {
+        return Err(HttpParseError::HeaderTooLarge);
+    }
+
+    let header_bytes = &buf[..delim_start];
+    let body_prefix = &buf[delim_start + delim_len..];
+
+    let header_str = std::str::from_utf8(header_bytes)
+        .map_err(|_| HttpParseError::BadRequest("HTTP headers contain non-UTF-8 bytes".into()))?;
+
+    let mut lines = header_str.split('\n').map(|l| l.trim_end_matches('\r'));
+    let request_line = lines
+        .next()
+        .ok_or_else(|| HttpParseError::BadRequest("empty request line".into()))?
+        .trim();
+
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.is_empty() {
+        return Err(HttpParseError::BadRequest("empty request line".into()));
+    }
+
+    let method = parts[0];
+    if method == "CONNECT" {
+        return parse_http_connect_request(buf).map(HttpInboundRequest::Connect);
+    }
+
+    if !is_http_method_token(method) {
+        return Err(HttpParseError::BadRequest(format!(
+            "invalid method token: '{method}'"
+        )));
+    }
+
+    if !is_plain_forward_method(method) {
+        return Err(HttpParseError::MethodNotAllowed(method.to_string()));
+    }
+
+    if parts.len() != 3 {
+        return Err(HttpParseError::BadRequest(format!(
+            "malformed request line: '{request_line}'"
+        )));
+    }
+
+    let request_target = parts[1];
+    let version_str = parts[2];
+
+    // Origin-form ('/'...) or asterisk-form ('*') is not a valid proxy forward request.
+    if request_target.starts_with('/') || request_target == "*" {
+        return Err(HttpParseError::MethodNotAllowed(method.to_string()));
+    }
+
+    let version = match version_str {
+        "HTTP/1.1" => HttpVersion::Http11,
+        "HTTP/1.0" => HttpVersion::Http10,
+        other => return Err(HttpParseError::UnsupportedVersion(other.to_string())),
+    };
+
+    let (target, origin_target, default_host_header) = parse_http_proxy_uri(request_target)?;
+
+    // Parse remaining headers and collect custom Connection hop-by-hop header names.
+    let mut raw_headers: Vec<(&str, &str)> = Vec::new();
+    let mut dynamic_hop_by_hop: Vec<String> = Vec::new();
+
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = line.split_once(':').ok_or_else(|| {
+            HttpParseError::BadRequest(format!("malformed HTTP header line: '{line}'"))
+        })?;
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() {
+            return Err(HttpParseError::BadRequest(
+                "empty HTTP header name".to_string(),
+            ));
+        }
+        if name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("proxy-connection")
+        {
+            for token in value.split(',') {
+                let tok = token.trim();
+                if !tok.is_empty() {
+                    dynamic_hop_by_hop.push(tok.to_ascii_lowercase());
+                }
+            }
+        }
+        raw_headers.push((name, value));
+    }
+
+    let mut rewritten = String::with_capacity(header_str.len() + 64);
+    rewritten.push_str(method);
+    rewritten.push(' ');
+    rewritten.push_str(&origin_target);
+    rewritten.push(' ');
+    rewritten.push_str(version.as_str());
+    rewritten.push_str("\r\n");
+
+    let mut has_host = false;
+    for (name, value) in raw_headers {
+        let lower = name.to_ascii_lowercase();
+        let is_hop_by_hop = matches!(
+            lower.as_str(),
+            "connection"
+                | "proxy-connection"
+                | "proxy-authorization"
+                | "keep-alive"
+                | "te"
+                | "trailers"
+                | "upgrade"
+        ) || dynamic_hop_by_hop.iter().any(|h| h == &lower);
+
+        if is_hop_by_hop {
+            continue;
+        }
+        if lower == "host" {
+            has_host = true;
+        }
+        rewritten.push_str(name);
+        rewritten.push_str(": ");
+        rewritten.push_str(value);
+        rewritten.push_str("\r\n");
+    }
+
+    if !has_host {
+        rewritten.push_str("Host: ");
+        rewritten.push_str(&default_host_header);
+        rewritten.push_str("\r\n");
+    }
+    rewritten.push_str("Connection: close\r\n\r\n");
+
+    let mut forwarded_bytes = rewritten.into_bytes();
+    forwarded_bytes.extend_from_slice(body_prefix);
+
+    Ok(HttpInboundRequest::PlainForward(HttpPlainRequest {
+        method: method.to_string(),
+        target,
+        version,
+        forwarded_bytes,
+    }))
+}
+
+/// Reads an inbound HTTP proxy request (`CONNECT` or plain HTTP forward) up to 8 KiB.
+pub async fn read_http_inbound_request<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    initial_buffer: Option<&[u8]>,
+) -> Result<HttpInboundRequest, HttpParseError> {
+    let mut buf = Vec::with_capacity(1024);
+    if let Some(init) = initial_buffer {
+        if !init.is_empty() {
+            buf.extend_from_slice(init);
+        }
+    }
+
+    let mut chunk = [0u8; 1024];
+
+    loop {
+        if let Some((pos, _)) = find_header_delimiter(&buf) {
+            if pos > MAX_HEADER_SIZE {
+                return Err(HttpParseError::HeaderTooLarge);
+            }
+            return parse_http_inbound_request(&buf);
+        }
+
+        if buf.len() >= MAX_HEADER_SIZE {
+            return Err(HttpParseError::HeaderTooLarge);
+        }
+
+        let max_to_read = (MAX_HEADER_SIZE - buf.len()).min(chunk.len());
+        let n = stream
+            .read(&mut chunk[..max_to_read])
+            .await
+            .map_err(|_| HttpParseError::PrematureEof)?;
+
+        if n == 0 {
+            if buf.is_empty() {
+                return Err(HttpParseError::ZeroByteProbe);
+            }
+            return Err(HttpParseError::PrematureEof);
+        }
+
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// Unified inbound handshake helper supporting both HTTP CONNECT and plain HTTP proxy forwarding.
+pub async fn handshake_and_parse_inbound<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Result<HttpInboundRequest, HttpParseError> {
+    match read_http_inbound_request(stream, None).await {
+        Ok(req) => Ok(req),
+        Err(e) => {
+            if let Some(resp) = e.response_bytes() {
+                let _ = stream.write_all(resp).await;
+                let _ = stream.flush().await;
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Reads an HTTP CONNECT request from an async stream up to the 8 KB header limit.
@@ -607,5 +941,59 @@ mod tests {
             assert_eq!(err, HttpParseError::MethodNotAllowed("GET".into()));
             client_task.await.unwrap();
         });
+    }
+
+    #[test]
+    fn test_plain_http_proxy_request_rewrite_and_hop_by_hop_stripping() {
+        let raw = concat!(
+            "POST http://example.com:8080/api/v1/items?a=1#frag HTTP/1.1\r\n",
+            "Host: example.com:8080\r\n",
+            "Proxy-Connection: keep-alive\r\n",
+            "Proxy-Authorization: Basic secret\r\n",
+            "Connection: keep-alive, X-Custom-Hop\r\n",
+            "X-Custom-Hop: drop-me\r\n",
+            "Content-Length: 11\r\n",
+            "X-Trace: keep-me\r\n",
+            "\r\n",
+            "hello world"
+        );
+        let parsed = parse_http_inbound_request(raw.as_bytes()).expect("valid plain proxy request");
+        match parsed {
+            HttpInboundRequest::PlainForward(req) => {
+                assert_eq!(req.method, "POST");
+                assert_eq!(req.target.host, TargetHost::Domain("example.com".into()));
+                assert_eq!(req.target.port, 8080);
+                assert_eq!(req.version, HttpVersion::Http11);
+                let out = String::from_utf8(req.forwarded_bytes).unwrap();
+                assert!(out.starts_with("POST /api/v1/items?a=1 HTTP/1.1\r\n"));
+                assert!(out.contains("Host: example.com:8080\r\n"));
+                assert!(out.contains("Content-Length: 11\r\n"));
+                assert!(out.contains("X-Trace: keep-me\r\n"));
+                assert!(out.contains("Connection: close\r\n\r\nhello world"));
+                assert!(!out.contains("Proxy-Connection"));
+                assert!(!out.contains("Proxy-Authorization"));
+                assert!(!out.contains("X-Custom-Hop"));
+            }
+            other => panic!("expected PlainForward, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_plain_http_proxy_origin_form_and_https_scheme_rejected() {
+        let err = parse_http_inbound_request(b"GET /local HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .unwrap_err();
+        assert_eq!(err, HttpParseError::MethodNotAllowed("GET".into()));
+
+        let err_https = parse_http_inbound_request(
+            b"GET https://example.com/secret HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        )
+        .unwrap_err();
+        assert!(matches!(err_https, HttpParseError::BadRequest(_)));
+
+        let err_trace = parse_http_inbound_request(
+            b"TRACE http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        )
+        .unwrap_err();
+        assert_eq!(err_trace, HttpParseError::MethodNotAllowed("TRACE".into()));
     }
 }

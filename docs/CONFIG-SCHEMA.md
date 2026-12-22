@@ -29,9 +29,9 @@
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `mixed` | `SocketAddr`（可选） | 当 `mixed`/`socks`/`http` 均未设置时为 `127.0.0.1:18484` | 首字节嗅探混合端口（`0x05` 为 SOCKS5，其余按 HTTP CONNECT 处理） |
-| `socks` | `SocketAddr`（可选） | `null` | 独立 SOCKS5 监听端点 |
-| `http` | `SocketAddr`（可选） | `null` | 独立 HTTP CONNECT 监听端点 |
+| `mixed` | `SocketAddr`（可选） | 当 `mixed`/`socks`/`http` 均未设置时为 `127.0.0.1:18484` | 首字节嗅探混合端口（`0x05` 为 SOCKS5，其余按 HTTP CONNECT / 普通 HTTP 代理转发处理） |
+| `socks` | `SocketAddr`（可选） | `null` | 独立 SOCKS5（TCP CONNECT + UDP ASSOCIATE）监听端点 |
+| `http` | `SocketAddr`（可选） | `null` | 独立 HTTP（CONNECT 隧道 + 绝对 URI 普通 HTTP 转发）监听端点 |
 | `allow_lan` | `bool` | `false` | 为 `false` 时拒绝任何非 loopback 地址（含 `0.0.0.0`、`[::]` 与局域网 IP） |
 
 约束：三个端点不能配置重复的监听地址。
@@ -74,13 +74,18 @@
 
 以 `<name>: <outbound_config>` 映射定义命名出站节点与选择策略组，规则中的 `<POLICY>` 可直接引用此处定义的 `<name>`：
 
-- 名称约束：不能为空、仅由 ASCII 字母、数字、`-` 或 `_` 组成，且不能使用保留策略名 `DIRECT` / `REJECT`（大小写不敏感）。
+- 名称约束：不能为空、仅由 ASCII 字母、数字、`-` 或 `_` 组成，且不能使用保留策略名 `DIRECT` / `REJECT` / `REJECT-DROP`（大小写不敏感）。
 - 当前支持类型：
-  - `type: socks5`：标准 SOCKS5 TCP 出站（支持 RFC 1928 无认证 `0x00` 与 RFC 1929 用户名/密码认证 `0x02`）。
+  - `type: socks5`：标准 SOCKS5 TCP/UDP 出站（支持 RFC 1928 无认证 `0x00` 与 RFC 1929 用户名/密码认证 `0x02`）。
     - `server`（必填，`string`）：上游 SOCKS5 地址（`host:port` 或 `[ipv6]:port`，端口范围 `1..=65535`）。
     - `username`（可选，`string`）：RFC 1929 用户名（1..=255 字节，不可为空）。
     - `password`（可选，`string`）：RFC 1929 密码（1..=255 字节，不可为空）。
     - 约束：`username` 与 `password` 必须同时提供或同时省略；日志与 `Debug` 输出会对 `password` 脱敏。
+  - `type: http`（标准 HTTP CONNECT TCP 出站，M3.3）：支持 RFC 9110 `CONNECT` 隧道与可选 RFC 7617 Basic 认证。
+    - `server`（必填，`string`）：上游 HTTP 代理地址（`host:port` 或 `[ipv6]:port`，端口范围 `1..=65535`）。
+    - `username`（可选，`string`）：Basic 认证用户名（不可为空，且不能含 `:`、`\r`、`\n`）。
+    - `password`（可选，`string`）：Basic 认证密码（不可为空，且不能含 `\r`、`\n`）。
+    - 约束：`username` 与 `password` 必须同时提供或同时省略；日志与 `Debug` 输出会对 `password` 脱敏；仅支持 TCP（UDP 命中该出站时静默丢弃并记录 debug 日志）。
   - `type: trojan`（标准 Trojan TCP 出站，M2.2）：基于 TLS 传输的 Trojan 协议。
     - `server`（必填，`string`）：上游 Trojan 服务端地址（`host:port` 或 `[ipv6]:port`，端口范围 `1..=65535`）。
     - `password`（必填，`string`）：Trojan 认证密码（经纯 Rust FIPS 180-4 SHA-224 处理为 56 字符十六进制摘要；日志与调试信息中自动脱敏）。
@@ -109,18 +114,24 @@
 规则按声明顺序**首个匹配生效**，末尾**必须**有一条显式的 `MATCH,<POLICY>` 默认动作，且 `MATCH` 不能出现在末尾之前。
 
 当前支持策略（`<POLICY>`）：
-- `DIRECT`：通过系统 DNS 解析并直连目标。
-- `REJECT`：拒绝连接，不发起出站拨号；SOCKS5 返回 `REP = 0x02`（Connection not allowed by ruleset），HTTP CONNECT 返回 `403 Forbidden`。
+- `DIRECT`：通过已配置的独立 DNS（或省略 `dns:` 时的系统解析器）解析并直连目标。
+- `REJECT`：拒绝连接，不发起出站拨号；SOCKS5 返回 `REP = 0x02`（Connection not allowed by ruleset），HTTP 返回 `403 Forbidden`，UDP 静默丢弃。
+- `REJECT-DROP`（M3.3）：不返回协议拒绝响应，直接静默断开 TCP 连接或丢弃 UDP 数据报。
 - `<outbound_name>`：将连接经由 `outbounds` 中已声明的对应命名出站节点转发；引用未定义的出站名称会在配置校验阶段直接失败。
 
 当前支持规则类型：
 1. `DOMAIN,<host>,<POLICY>`：精确域名匹配（大小写不敏感，规范化尾随 `.`；国际化域名需与请求中的 ASCII / Punycode 形式一致）。
 2. `DOMAIN-SUFFIX,<suffix>,<POLICY>`：按 DNS 标签边界匹配域名后缀（例如 `example.org` 匹配 `example.org` 与 `sub.example.org`，不匹配 `badexample.org`）。
-3. `IP-CIDR,<cidr>,<POLICY>[,no-resolve]`：IPv4 或 IPv6 CIDR 匹配。
+3. `DOMAIN-KEYWORD,<keyword>,<POLICY>`（M3.3）：对目标域名执行大小写不敏感的子串匹配（仅对域名目标生效）。
+4. `IP-CIDR,<cidr>,<POLICY>[,no-resolve]`：IPv4 或 IPv6 目标 CIDR 匹配。
    - 若目标本身是 IP，直接匹配。
-   - 若目标为域名且**未**指定 `no-resolve`，则仅在求值到达该规则时触发系统 DNS 解析（在单次求值内缓存结果并保留原始域名）；若解析失败则跳过该条继续向下匹配。
+   - 若目标为域名且**未**指定 `no-resolve`，则仅在求值到达该规则时触发 DNS 解析（在单次求值内缓存结果并保留原始域名）；若解析失败则跳过该条继续向下匹配。
    - 若目标为域名且指定了 `no-resolve`，则不触发 DNS 解析，直接跳过。
-4. `MATCH,<POLICY>`：显式默认动作，必须位于规则列表末尾。
+5. `SRC-IP-CIDR,<cidr>,<POLICY>`（M3.3）：按入站客户端源 IP 匹配 IPv4 / IPv6 CIDR（自动归一化 IPv4-mapped IPv6，不触发 DNS 解析）。
+6. `NETWORK,<tcp|udp>,<POLICY>`（M3.3）：按传输层协议（`tcp` 或 `udp`，大小写不敏感）匹配。
+7. `DST-PORT,<port|start-end>,<POLICY>`（M3.3）：按目标单端口（如 `443`）或闭区间（如 `8000-8080`，`1..=65535`）匹配。
+8. `SRC-PORT,<port|start-end>,<POLICY>`（M3.3）：按入站客户端源端口或闭区间匹配。
+9. `MATCH,<POLICY>`：显式默认动作，必须位于规则列表末尾。
 
 ## 4. CLI 用法与配置快照重载
 

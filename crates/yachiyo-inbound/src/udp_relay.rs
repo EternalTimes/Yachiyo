@@ -20,8 +20,8 @@ use tracing::{debug, info, warn};
 
 use yachiyo_core::{
     ConnMetadata, ConnectionGuard, ConnectionTracker, DiagnosticsTracker, MAX_UDP_PACKET_SIZE,
-    Policy, ResolvePurpose, ResolvedOutbound, Resolver, Socks5Auth, Socks5Dialer,
-    Socks5OutboundConfig, TargetAddr, TargetHost, TrojanDialer, TrojanOutboundConfig,
+    Network, Policy, ResolvePurpose, ResolvedOutbound, Resolver, RuleEvalContext, Socks5Auth,
+    Socks5Dialer, Socks5OutboundConfig, TargetAddr, TargetHost, TrojanDialer, TrojanOutboundConfig,
     decode_socks5_udp_packet, encode_socks5_udp_packet, encode_trojan_udp_packet,
     read_trojan_udp_packet, resolve_udp_target_with_resolver,
 };
@@ -202,9 +202,10 @@ pub async fn run_udp_association(
                 let payload = pkt.payload.to_vec();
                 let payload_len = payload.len() as u64;
 
+                let rule_ctx = RuleEvalContext::new(&target, Network::Udp, Some(src_addr));
                 let rule_match = config
                     .rules
-                    .evaluate_with_resolver(&target, &config.resolver)
+                    .evaluate_context(&rule_ctx, &config.resolver)
                     .await;
                 debug!(
                     conn_id = meta.conn_id,
@@ -216,7 +217,7 @@ pub async fn run_udp_association(
                 );
 
                 let resolved = match &rule_match.policy {
-                    Policy::Reject => continue,
+                    Policy::Reject | Policy::RejectDrop => continue,
                     Policy::Direct => ResolvedOutbound::Direct,
                     Policy::Outbound(name) => match config.outbounds.resolve(name) {
                         Ok(r) => r,
@@ -228,7 +229,15 @@ pub async fn run_udp_association(
                 };
 
                 let relay_key = match &resolved {
-                    ResolvedOutbound::Reject => continue,
+                    ResolvedOutbound::Reject | ResolvedOutbound::RejectDrop => continue,
+                    ResolvedOutbound::Http(cfg) => {
+                        debug!(
+                            conn_id = meta.conn_id,
+                            server = %cfg.server,
+                            "HTTP CONNECT outbound does not support UDP relay; dropping datagram"
+                        );
+                        continue;
+                    }
                     ResolvedOutbound::Direct => RelayKey::Direct,
                     ResolvedOutbound::Socks5(cfg) => RelayKey::Socks5 {
                         server: cfg.server.clone(),
@@ -331,7 +340,9 @@ pub async fn run_udp_association(
                             .await;
                         });
                     }
-                    ResolvedOutbound::Reject => continue,
+                    ResolvedOutbound::Reject
+                    | ResolvedOutbound::RejectDrop
+                    | ResolvedOutbound::Http(_) => continue,
                 }
 
                 relays.insert(

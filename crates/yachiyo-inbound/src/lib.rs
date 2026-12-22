@@ -11,8 +11,10 @@ pub mod socks5;
 pub mod udp_relay;
 
 pub use http::{
-    HttpConnectRequest, HttpParseError, HttpVersion, MAX_HEADER_SIZE, handle_http_connection,
-    parse_http_connect_request, read_http_connect_request,
+    HttpConnectRequest, HttpInboundRequest, HttpParseError, HttpPlainRequest, HttpVersion,
+    MAX_HEADER_SIZE, handle_http_connection, handshake_and_parse_inbound,
+    parse_http_connect_request, parse_http_inbound_request, read_http_connect_request,
+    read_http_inbound_request,
 };
 pub use listener::{InboundConfig, InboundListener, ListenerKind, RuntimeSnapshot, run_server};
 pub use sniffer::{InboundProtocol, Protocol, SniffError, identify_protocol, sniff_protocol};
