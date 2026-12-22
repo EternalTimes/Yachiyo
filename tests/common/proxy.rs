@@ -33,6 +33,7 @@ pub struct ProxyProcess {
     pub socks_addr: Option<SocketAddr>,
     pub http_addr: Option<SocketAddr>,
     logs: Arc<Mutex<Vec<String>>>,
+    auto_ipc_path: Option<std::path::PathBuf>,
 }
 
 impl ProxyProcess {
@@ -100,6 +101,27 @@ impl ProxyProcess {
             cmd.arg(arg);
         }
 
+        // Isolate IPC socket per test instance unless the caller explicitly passed one,
+        // preventing parallel E2E tests from contending on `/tmp/yachiyo.sock`.
+        let has_explicit_ipc = config
+            .extra_args
+            .iter()
+            .any(|a| a == "--ipc-path" || a == "--socket" || a.starts_with("--ipc-path="));
+        let auto_ipc_path = if has_explicit_ipc {
+            None
+        } else {
+            static IPC_SEQ: AtomicU16 = AtomicU16::new(1);
+            let seq = IPC_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "yachiyo-e2e-ipc-{}-{}.sock",
+                std::process::id(),
+                seq
+            ));
+            let _ = std::fs::remove_file(&path);
+            cmd.arg("--ipc-path").arg(&path);
+            Some(path)
+        };
+
         // If no explicit listener argument is provided, default mixed is 127.0.0.1:18484
         if mixed.is_none() && socks.is_none() && http.is_none() {
             mixed = Some("127.0.0.1:18484".parse().unwrap());
@@ -152,6 +174,7 @@ impl ProxyProcess {
             socks_addr: socks,
             http_addr: http,
             logs,
+            auto_ipc_path,
         })
     }
 
@@ -271,6 +294,9 @@ impl Drop for ProxyProcess {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
+        }
+        if let Some(path) = self.auto_ipc_path.take() {
+            let _ = std::fs::remove_file(path);
         }
     }
 }

@@ -70,7 +70,18 @@ pub async fn run() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // 5. Initialize connection concurrency tracker and reload baseline
+    // 5. Register OS termination signals BEFORE binding sockets so early SIGTERM/SIGINT
+    //    always routes through graceful drain rather than the default OS signal disposition.
+    let term_signals = match signal::TerminationSignals::register() {
+        Ok(s) => s,
+        Err(err) => {
+            error!(error = %err, "failed to register termination signal handlers");
+            eprintln!("Error registering signal handlers: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // 6. Initialize connection concurrency tracker and reload baseline
     let tracker = ConnectionTracker::new(runtime.max_connections);
     let reload_baseline = ReloadBaseline::from(&runtime);
     let outbounds = Arc::clone(&runtime.inbound.outbounds);
@@ -172,7 +183,7 @@ pub async fn run() -> ExitCode {
                 }
             }
         }
-        sig_res = signal::wait_for_signal() => {
+        sig_res = term_signals.wait() => {
             if let Err(e) = sig_res {
                 error!(error = %e, "failed to register or listen for termination signal; aborting accept loops");
                 let _ = shutdown_tx.send(true);

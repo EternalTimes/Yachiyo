@@ -53,33 +53,62 @@ impl ShutdownOutcome {
     }
 }
 
+/// Pre-registered OS termination signal listener.
+///
+/// Constructing this before binding inbound sockets avoids any startup window where
+/// a fast `SIGTERM`/`SIGINT` would hit the default OS termination disposition.
+#[cfg(unix)]
+pub struct TerminationSignals {
+    sigterm: tokio::signal::unix::Signal,
+    sigint: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl TerminationSignals {
+    /// Registers OS handlers for `SIGINT` and `SIGTERM`.
+    pub fn register() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            sigterm: signal(SignalKind::terminate())?,
+            sigint: signal(SignalKind::interrupt())?,
+        })
+    }
+
+    /// Waits for either `SIGINT` or `SIGTERM` and returns its name.
+    pub async fn wait(mut self) -> std::io::Result<&'static str> {
+        tokio::select! {
+            _ = self.sigint.recv() => Ok("SIGINT"),
+            _ = self.sigterm.recv() => Ok("SIGTERM"),
+        }
+    }
+}
+
+/// Pre-registered OS termination signal listener on non-Unix platforms.
+#[cfg(not(unix))]
+pub struct TerminationSignals;
+
+#[cfg(not(unix))]
+impl TerminationSignals {
+    /// Registers termination signal support.
+    pub fn register() -> std::io::Result<Self> {
+        Ok(Self)
+    }
+
+    /// Waits for `Ctrl-C`.
+    pub async fn wait(self) -> std::io::Result<&'static str> {
+        tokio::signal::ctrl_c().await?;
+        Ok("Ctrl-C")
+    }
+}
+
 /// Awaits an OS termination signal.
 ///
 /// On Unix (macOS, Linux), listens concurrently for `SIGINT` (Ctrl-C) and `SIGTERM`.
 /// On non-Unix platforms, falls back to `tokio::signal::ctrl_c()`.
 ///
 /// Returns the name of the caught signal upon success.
-#[cfg(unix)]
 pub async fn wait_for_signal() -> std::io::Result<&'static str> {
-    use tokio::signal::unix::{SignalKind, signal};
-
-    let mut sigterm = signal(SignalKind::terminate())?;
-    tokio::select! {
-        res = tokio::signal::ctrl_c() => {
-            res?;
-            Ok("SIGINT")
-        }
-        _ = sigterm.recv() => {
-            Ok("SIGTERM")
-        }
-    }
-}
-
-/// Awaits an OS termination signal on non-Unix platforms.
-#[cfg(not(unix))]
-pub async fn wait_for_signal() -> std::io::Result<&'static str> {
-    tokio::signal::ctrl_c().await?;
-    Ok("Ctrl-C")
+    TerminationSignals::register()?.wait().await
 }
 
 /// Coordinates the connection drain sequence after a termination signal has been received.
