@@ -69,7 +69,7 @@
 - `prefer_ipv4`（可选，`bool`，默认 `true`）：`A` / `AAAA` 双栈并发解析后的首选顺序。
 - `ca_cert`（可选，`string`）：DoT/DoH 自定义受信任 CA 证书路径（PEM/DER，上限 2 MiB）。
 - `skip_cert_verify`（可选，`bool`，默认 `false`）：是否跳过 DoT/DoH TLS 证书校验（默认严格校验）。
-- `allow_tls12`（可选，`bool`，默认 `false`）：默认仅允许 **TLS 1.3** 与现代 AEAD 套件；显式设为 `true` 时额外允许现代 ECDHE+AEAD TLS 1.2，继续禁用静态 RSA、RC4、3DES、AES-CBC 与 MD5/SHA-1。
+- `allow_tls12`（可选，`bool`，默认 `false`）：默认仅允许 **TLS 1.3** 与现代 AEAD 套件（并默认优先启用纯 Rust `X25519MLKEM768` 后量子混合密钥交换）；显式设为 `true` 时额外允许现代 ECDHE+AEAD TLS 1.2，继续禁用静态 RSA、RC4、3DES、AES-CBC 与 MD5/SHA-1。
 
 ### `outbounds`（YAC-008 & M2）
 
@@ -87,14 +87,23 @@
     - `username`（可选，`string`）：Basic 认证用户名（不可为空，且不能含 `:`、`\r`、`\n`）。
     - `password`（可选，`string`）：Basic 认证密码（不可为空，且不能含 `\r`、`\n`）。
     - 约束：`username` 与 `password` 必须同时提供或同时省略；日志与 `Debug` 输出会对 `password` 脱敏；仅支持 TCP（UDP 命中该出站时静默丢弃并记录 debug 日志）。
-  - `type: trojan`（标准 Trojan TCP 出站，M2.2）：基于 TLS 传输的 Trojan 协议。
+  - `type: trojan`（标准 Trojan TCP/UDP 出站，M2.2 / M3.1 / M4.3）：基于 TLS 1.3（默认优先 `X25519MLKEM768` 后量子混合密钥交换）及可选 WebSocket 传输的 Trojan 协议。
     - `server`（必填，`string`）：上游 Trojan 服务端地址（`host:port` 或 `[ipv6]:port`，端口范围 `1..=65535`）。
     - `password`（必填，`string`）：Trojan 认证密码（经纯 Rust FIPS 180-4 SHA-224 处理为 56 字符十六进制摘要；日志与调试信息中自动脱敏）。
     - `sni`（可选，`string`）：TLS Server Name Indication（若未指定则默认从 `server` 提取主机名；若是 IP 地址则使用对应 IP 类型 ServerName）。
-    - `alpn`（可选，`Vec<string>`，默认 `["h2", "http/1.1"]`）：TLS ALPN 协商应用层协议列表。
+    - `alpn`（可选，`Vec<string>`，原生 TLS 默认 `["h2", "http/1.1"]`，配置 `transport: ws` 时默认 `["http/1.1"]`）：TLS ALPN 协商应用层协议列表。
     - `ca_cert`（可选，`string`）：自定义受信任根证书文件路径（支持 PEM `CERTIFICATE` 或 ASN.1 DER 格式，上限 2 MiB），用于在不关闭证书校验的前提下验证自建 CA 或受控测试服务端证书。
     - `skip_cert_verify`（可选，`bool`，默认 `false`）：是否跳过 TLS 证书合法性校验（仅限受控开发/实验场景显式启用）。
-    - `allow_tls12`（可选，`bool`，默认 `false`）：默认仅启用 **TLS 1.3** + 零弱加密基线；显式设为 `true` 时允许现代 ECDHE+AEAD TLS 1.2（仍禁止静态 RSA、RC4、3DES、AES-CBC 与弱哈希）。
+    - `allow_tls12`（可选，`bool`，默认 `false`）：默认仅启用 **TLS 1.3** + `X25519MLKEM768` + 零弱加密基线；显式设为 `true` 时允许现代 ECDHE+AEAD TLS 1.2（仍禁止静态 RSA、RC4、3DES、AES-CBC 与弱哈希）。
+    - `transport`（可选，object）：可选传输层封装，当前支持 RFC 6455 WebSocket（`type: ws`，`path` 必须以 `/` 开头，可选 `host` 与 `headers`，严格拦截 CR/LF/NUL 注入及保留升级头覆盖）。
+  - `type: shadowsocks`（Shadowsocks AEAD / AEAD-2022 TCP & UDP 出站，M4.2）：仅允许现代 AEAD 与 SIP022 套件，配置阶段硬性拒绝所有弱流加密（`rc4*`、`aes-*-cfb`、`aes-*-ctr`、`chacha20`、`none` 等）。
+    - `server`（必填，`string`）：上游 Shadowsocks 服务端地址（`host:port` 或 `[ipv6]:port`，端口范围 `1..=65535`）。
+    - `cipher`（必填，`string`）：允许值仅限 `aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`、`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305`。
+    - `password`（必填，`string`）：经典 AEAD 为口令（经 `EVP_BytesToKey` 派生）；AEAD-2022 为标准 Base64 编码的 16 字节或 32 字节 PSK。日志与 `Debug` 输出严格脱敏。
+  - `type: vless`（标准 VLESS v0 TCP & UDP 出站，M4.3）：基于 TLS 1.3（默认优先 `X25519MLKEM768` 后量子混合密钥交换）及可选 WebSocket 传输的 VLESS 协议。
+    - `server`（必填，`string`）：上游 VLESS 服务端地址（`host:port` 或 `[ipv6]:port`，端口范围 `1..=65535`）。
+    - `uuid`（必填，`string`）：标准 36 字符连字符 UUID 或 32 字符十六进制 UUID（日志与 `Debug` 输出严格脱敏为 `[REDACTED_UUID]`）。
+    - `sni` / `alpn` / `ca_cert` / `skip_cert_verify` / `allow_tls12` / `transport`：语义与 `type: trojan` 完全一致（支持 `transport: { type: ws, path, host, headers }`，启用 WebSocket 且未显式指定 `alpn` 时默认协商 `["http/1.1"]`）。
   - `type: selector`（选择策略组）：静态或手动选择候选节点。
     - `outbounds`（必填，`Vec<string>`）：非空候选出站列表（可引用其他已定义的出站节点或 `DIRECT` / `REJECT`）。
     - `selected`（可选，`string`）：初始激活的目标（若省略则默认取 `outbounds` 首项；若指定则必须存在于 `outbounds` 列表中）。

@@ -1,8 +1,8 @@
 # Yachiyo
 
-类似 Mihomo 的跨平台代理内核，首发 macOS。当前已完成 M1–M2（`v0.1` 显式 TCP 代理链路）以及 M3（`v0.2`）显式代理、独立 DNS、TLS 1.3 基线与 `YAC-003`/`YAC-004` 选型调研，待维护者按证据定案 `D05`（macOS TUN 路线）与 `D11`（后量子 TLS 引擎）后推进 TUN 实机接入。
+类似 Mihomo 的跨平台代理内核，首发 macOS。当前已完成 M1–M2（`v0.1`）、M3（`v0.2`）显式代理与独立 DNS、**ADR-003**（纯 `AGPL-3.0-only` 后量子 TLS 路线），以及 M4.1–M4.3（纯 Rust `X25519MLKEM768` 后量子混合密钥交换、Shadowsocks AEAD/AEAD-2022、VLESS + TLS/WS、Trojan + WS）；macOS TUN 路线 `D05` 仍保持 `open` 待定案。
 
-项目名称、macOS 首发、Rust 单语言实现（ADR-001，2026-11-08）与 `AGPL-3.0-only` 许可证（ADR-002）均已确认；后续阶段方案仍按决策记录推进（macOS TUN 路线 `D05` 仍待实验证据定案）。
+项目名称、macOS 首发、Rust 单语言实现（ADR-001，2026-11-08）、纯 `AGPL-3.0-only` 许可证（ADR-002）与纯 Rust/ring TLS 后量子路线（ADR-003，2026-12-22）均已确认；macOS TUN 路线 `D05` 仍待实验证据与维护者定案。
 
 ## 文档入口
 
@@ -29,13 +29,14 @@
 
 ## 当前状态与下一目标
 
-- **已落地能力（M1–M2 / `v0.1` + M3 / `v0.2` 显式代理与基础能力）**：
+- **已落地能力（M1–M3 显式代理与 DNS + M4.1–M4.3 后量子 TLS 与多协议出站）**：
   - 入站：mixed 首字节嗅探端口（默认 `127.0.0.1:18484`）及独立 SOCKS5（TCP CONNECT + UDP ASSOCIATE）/ HTTP（CONNECT + 绝对 URI 普通 HTTP 转发）监听，默认限制 loopback。
   - 规则与策略：版本化原生 YAML 配置（`schema_version: 1`），顺序规则（`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`SRC-IP-CIDR`、`NETWORK`、`DST-PORT`、`SRC-PORT`、`MATCH`），`DIRECT` / `REJECT` / `REJECT-DROP`，`Selector` / `UrlTest` / `Fallback` 策略组与主动 HTTP 204 探针。
-  - 出站：SOCKS5（TCP/UDP，无认证 / RFC 1929）、HTTP CONNECT（含 Basic 认证）、Trojan（TCP/UDP，默认仅 **TLS 1.3** + 零弱加密基线，可选 `allow_tls12` / `ca_cert`，已通过与独立 `Xray 26.3.27` 服务端 TCP/UDP 互通测试）。
+  - 安全与后量子 TLS（ADR-003）：坚持纯 `AGPL-3.0-only` 依赖树（禁用 `aws-lc-sys`/BoringSSL）；默认仅启用 **TLS 1.3** + 纯 Rust `X25519MLKEM768` 后量子混合密钥交换（已与独立 `Xray 26.3.27` Go 1.26.1 实测实时协商），可选 `allow_tls12` / `ca_cert`。
+  - 出站与传输：SOCKS5（TCP/UDP）、HTTP CONNECT（含 Basic 认证）、Trojan（TCP/UDP，TLS + 可选 RFC 6455 WebSocket）、Shadowsocks（仅 AEAD 与 SIP022 AEAD-2022，TCP/UDP，拒绝弱流加密）、VLESS v0（TCP/UDP，TLS + 可选 RFC 6455 WebSocket）；全部协议均已通过与独立 `Xray 26.3.27` 服务端的 TCP/UDP 互通验证（Tier 1–14）。
   - 独立 DNS（真实 IP 模式）：支持 `UDP` / `TCP` / `DoT` / `DoH`、`bootstrap` 解析隔离防环路、有界 TTL + 负缓存、显式 `fallback` 不静默退回系统 DNS。
   - 运维与控制面：`SIGHUP` 原子配置快照热重载（在途连接无损保持）、Unix 域套接字 IPC 实时诊断（`status` / `nodes` / `connections` / `stats` / `ping --json`）。
-- **下一阶段入口（M3 剩余 / `D05` & `D11` 定案）**：已产出 [YAC-003 审计报告](docs/YAC-003-TLS-TUN-AUDIT.md) 与 [YAC-004 调研报告](docs/YAC-004-MACOS-TUN-RESEARCH.md)；待维护者正式通过 ADR 确认 `D05`（macOS TUN 路线）与 `D11`（后量子 TLS 引擎）后实施 macOS TUN 接入与异常恢复。
+- **下一阶段入口**：M4 剩余项（REALITY、纯 Rust `ClientHello` Profile 对齐、Rule-Set / GeoIP / GeoSite、远端订阅与 Mihomo 翻译层）；以及待维护者对 `D05`（macOS TUN 路线，见 [YAC-004 调研报告](docs/YAC-004-MACOS-TUN-RESEARCH.md)）定案并授权后再推进 macOS TUN 接入。
 - **操作边界状态**：未安装系统守护服务，未修改本机系统代理、DNS 或路由设置。
 
 ## 许可证
