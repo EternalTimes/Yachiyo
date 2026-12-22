@@ -14,7 +14,12 @@
   - **M4.1（纯 Rust 后量子混合密钥交换 `X25519MLKEM768`）**：`done`。已通过 `ml-kem` + `ring::X25519` 实现 `rustls` `SupportedKxGroup`（`0x11ec`）并默认置于 TLS 1.3 首选组，已实测与本地 `Xray 26.3.27`（Go 1.26.1）实时协商 `X25519MLKEM768`。
   - **M4.2（Shadowsocks AEAD & AEAD-2022 出站）**：`done`。已实现经典 AEAD（`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）与 SIP022 AEAD-2022（`2022-blake3-aes-128-gcm` / `2022-blake3-aes-256-gcm` / `2022-blake3-chacha20-poly1305`）TCP/UDP 出站（硬性拒绝弱流加密），全 6 套件均已通过 Tier 13 及独立 `Xray` TCP/UDP 互通验证。
   - **M4.3（RFC 6455 WebSocket 传输与 VLESS + TLS/WS 出站）**：`done`。已实现纯 Rust RFC 6455 WebSocket 传输层（正交挂载于 VLESS 与 Trojan）及标准 VLESS v0 TCP/UDP 出站（自动继承 TLS 1.3 + `X25519MLKEM768`），并通过 Tier 14 自包含 Mock 与独立 `Xray` 互通验证。
-  - **M4 后续待推进**：REALITY、主流软件对齐 TLS `ClientHello` Profile（纯 Rust `rustls` 路径）、Rule-Set / GeoIP / GeoSite、远端订阅安全更新与 Mihomo 配置翻译层。
+  - **M4.4–M4.7（VLESS + REALITY、Rule-Set 与复合规则、Mihomo 翻译层与 IPC 策略切换）**：`done`。零新增第三方 crate：
+    - 纯 Rust XTLS REALITY 客户端（常量时间 RFC 7748 X25519 + AES-256-GCM SessionID 认证 + HMAC-SHA512 临时 Ed25519 证书验签 + TLS 1.3 记录层），已通过 Tier 15 与本地 `Xray 26.3.27` 实时 TCP/UDP 互通及错误 `short_id` 回落拒绝测试；
+    - 规则集提供者 `rule_providers`（本地 `file` 与受控 `https://` 原子刷新、反转域名 Trie 索引）与 `RULE-SET` / `AND` / `OR` / `NOT` 复合规则；
+    - 独立 Mihomo 配置子集翻译器 `yachiyo import-mihomo`（含结构化差异与不支持项报告，绝不静默丢弃）；
+    - IPC 运行时 `selector` 动态切换 `yachiyo select <group> <target>`；均已通过 Tier 16 端到端测试。
+  - **M4 剩余可选项**：纯 Rust `ClientHello` Profile 对齐、GeoIP / GeoSite 二进制库；以及待 `D05` 定案后的 macOS TUN。
 
 ## 1. 里程碑总览（`v0.1` → `v1.0`）
 

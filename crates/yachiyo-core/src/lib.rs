@@ -12,10 +12,13 @@ pub mod diagnostics;
 pub mod forward;
 pub mod group;
 pub mod http_outbound;
+pub mod mihomo;
 pub mod outbound;
 pub mod pq;
+pub mod reality;
 pub mod resolver;
 pub mod rule;
+pub mod ruleset;
 pub mod shadowsocks;
 pub mod socks5_outbound;
 pub mod tls;
@@ -44,14 +47,24 @@ pub use group::{
     probe_leaf_with_resolver,
 };
 pub use http_outbound::{HttpAuth, HttpDialer, HttpOutboundConfig, encode_base64};
+pub use mihomo::{TranslationOutput, TranslationReport, UnsupportedItem, translate_mihomo_yaml};
 pub use outbound::{DirectDialer, dial_direct, dial_direct_with_resolver};
 pub use pq::X25519MLKEM768;
+pub use reality::{RealityConfig, RealityStream, x25519};
 pub use resolver::{
     DEFAULT_DNS_CACHE_SIZE, DEFAULT_DNS_MAX_TTL, DEFAULT_DNS_NEGATIVE_TTL, DEFAULT_DNS_TIMEOUT,
     DnsConfig, DnsConfigError, DnsStatsSnapshot, DnsUpstream, MAX_DNS_MESSAGE_BYTES, RecordType,
     ResolvePurpose, Resolver, build_dns_query,
 };
-pub use rule::{IpCidr, Policy, PortRange, Rule, RuleError, RuleEvalContext, RuleMatch, RuleSet};
+pub use rule::{
+    IpCidr, Policy, PortRange, Rule, RuleError, RuleEvalContext, RuleMatch, RuleMatcher, RuleSet,
+};
+pub use ruleset::{
+    CompiledRuleSet, DEFAULT_RULE_PROVIDER_INTERVAL, DEFAULT_RULE_PROVIDER_TIMEOUT, DomainTrie,
+    IpCidrSet, MAX_RULE_PROVIDER_BYTES, MAX_RULE_PROVIDER_ENTRIES, RuleProviderBehavior,
+    RuleProviderEntry, RuleProviderFormat, RuleProviderRegistry, RuleProviderSource,
+    load_local_rule_provider_file, parse_https_provider_url, parse_rule_provider_payload,
+};
 pub use shadowsocks::{
     ShadowsocksCipher, ShadowsocksDialer, ShadowsocksOutboundConfig, ShadowsocksStream,
     ShadowsocksUdpSession, decode_shadowsocks_udp_packet, encode_shadowsocks_udp_packet,

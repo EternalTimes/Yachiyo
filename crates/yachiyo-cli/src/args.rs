@@ -131,6 +131,21 @@ pub enum QueryCommand {
     Stats,
     /// Ping running daemon and exit.
     Ping,
+    /// Switch the active target of a selector outbound group at runtime via IPC.
+    Select {
+        /// Selector group name.
+        group: String,
+        /// Candidate outbound name to activate.
+        target: String,
+    },
+    /// Translate a Mihomo (Clash Meta) YAML config subset into Yachiyo native YAML with a diff report.
+    ImportMihomo {
+        /// Path to the input Mihomo YAML file.
+        input: PathBuf,
+        /// Optional path to write the translated Yachiyo YAML (defaults to stdout).
+        #[arg(short = 'o', long, value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
     /// Query running daemon via IPC.
     Query {
         /// Optional command target (default: status).

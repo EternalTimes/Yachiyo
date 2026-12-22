@@ -5,12 +5,17 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use tracing::debug;
 
 use crate::address::{TargetAddr, TargetHost};
 use crate::context::Network;
 use crate::resolver::{ResolvePurpose, Resolver};
+use crate::ruleset::RuleProviderRegistry;
+
+const MAX_COMPOSITE_DEPTH: usize = 8;
+const MAX_COMPOSITE_SUBRULES: usize = 32;
 
 /// Routing action selected by a rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,6 +263,430 @@ pub enum RuleError {
     MissingFinalMatch,
 }
 
+/// Policy-free rule condition used inside composite rules (`AND` / `OR` / `NOT`)
+/// and `classical` rule-providers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleMatcher {
+    Domain(String),
+    DomainSuffix(String),
+    DomainKeyword(String),
+    IpCidr { cidr: IpCidr, no_resolve: bool },
+    SrcIpCidr(IpCidr),
+    Network(Network),
+    DstPort(PortRange),
+    SrcPort(PortRange),
+    RuleSet { provider: String, no_resolve: bool },
+    And(Vec<RuleMatcher>),
+    Or(Vec<RuleMatcher>),
+    Not(Box<RuleMatcher>),
+}
+
+impl RuleMatcher {
+    /// Parses a classical rule-provider entry (policy-free rule expression).
+    pub fn parse_classical_entry(expr: &str) -> Result<Self, RuleError> {
+        Self::parse_inner(expr, 1)
+    }
+
+    fn parse_inner(expr: &str, depth: usize) -> Result<Self, RuleError> {
+        if depth > MAX_COMPOSITE_DEPTH {
+            return Err(RuleError::InvalidSyntax(format!(
+                "composite rule nesting depth exceeds maximum of {MAX_COMPOSITE_DEPTH}"
+            )));
+        }
+        let trimmed = expr.trim();
+        if trimmed.is_empty() {
+            return Err(RuleError::EmptyRule);
+        }
+
+        // Handle composite prefixes before naive comma splitting
+        if let Some(rest) = trimmed.strip_prefix("AND,") {
+            let subs = parse_composite_sublist(rest, depth + 1)?;
+            if subs.len() < 2 {
+                return Err(RuleError::InvalidSyntax(
+                    "AND matcher requires at least 2 sub-rules".to_string(),
+                ));
+            }
+            return Ok(Self::And(subs));
+        }
+        if let Some(rest) = trimmed.strip_prefix("OR,") {
+            let subs = parse_composite_sublist(rest, depth + 1)?;
+            if subs.len() < 2 {
+                return Err(RuleError::InvalidSyntax(
+                    "OR matcher requires at least 2 sub-rules".to_string(),
+                ));
+            }
+            return Ok(Self::Or(subs));
+        }
+        if let Some(rest) = trimmed.strip_prefix("NOT,") {
+            let subs = parse_composite_sublist(rest, depth + 1)?;
+            if subs.len() != 1 {
+                return Err(RuleError::InvalidSyntax(
+                    "NOT matcher requires exactly 1 sub-rule".to_string(),
+                ));
+            }
+            return Ok(Self::Not(Box::new(subs.into_iter().next().unwrap())));
+        }
+
+        let parts: Vec<&str> = trimmed.split(',').map(|p| p.trim()).collect();
+        match parts[0] {
+            "DOMAIN" => {
+                if parts.len() != 2 {
+                    return Err(RuleError::InvalidSyntax(format!(
+                        "DOMAIN matcher requires 2 fields: {trimmed}"
+                    )));
+                }
+                Ok(Self::Domain(normalize_domain(parts[1])?))
+            }
+            "DOMAIN-SUFFIX" => {
+                if parts.len() != 2 {
+                    return Err(RuleError::InvalidSyntax(format!(
+                        "DOMAIN-SUFFIX matcher requires 2 fields: {trimmed}"
+                    )));
+                }
+                Ok(Self::DomainSuffix(normalize_domain(parts[1])?))
+            }
+            "DOMAIN-KEYWORD" => {
+                if parts.len() != 2 {
+                    return Err(RuleError::InvalidSyntax(format!(
+                        "DOMAIN-KEYWORD matcher requires 2 fields: {trimmed}"
+                    )));
+                }
+                let kw = parts[1].trim();
+                if kw.is_empty()
+                    || kw.len() > 253
+                    || kw.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err(RuleError::InvalidKeyword(parts[1].to_string()));
+                }
+                Ok(Self::DomainKeyword(kw.to_ascii_lowercase()))
+            }
+            "IP-CIDR" | "IP-CIDR6" => {
+                if parts.len() != 2 && parts.len() != 3 {
+                    return Err(RuleError::InvalidSyntax(format!(
+                        "IP-CIDR matcher requires 2 or 3 fields: {trimmed}"
+                    )));
+                }
+                let cidr = IpCidr::parse(parts[1])?;
+                let no_resolve = match parts.get(2).copied() {
+                    None => false,
+                    Some("no-resolve") => true,
+                    Some(other) => {
+                        return Err(RuleError::InvalidSyntax(format!(
+                            "unknown IP-CIDR option '{other}'"
+                        )));
+                    }
+                };
+                Ok(Self::IpCidr { cidr, no_resolve })
+            }
+            "SRC-IP-CIDR" => {
+                if parts.len() != 2 {
+                    return Err(RuleError::InvalidSyntax(format!(
+                        "SRC-IP-CIDR matcher requires 2 fields: {trimmed}"
+                    )));
+                }
+                Ok(Self::SrcIpCidr(IpCidr::parse(parts[1])?))
+            }
+            "NETWORK" => {
+                if parts.len() != 2 {
+                    return Err(RuleError::InvalidSyntax(format!(
+                        "NETWORK matcher requires 2 fields: {trimmed}"
+                    )));
+                }
+                let net = match parts[1].to_ascii_lowercase().as_str() {
+                    "tcp" => Network::Tcp,
+                    "udp" => Network::Udp,
+                    other => return Err(RuleError::InvalidNetwork(other.to_string())),
+                };
+                Ok(Self::Network(net))
+            }
+            "DST-PORT" => {
+                if parts.len() != 2 {
+                    return Err(RuleError::InvalidSyntax(format!(
+                        "DST-PORT matcher requires 2 fields: {trimmed}"
+                    )));
+                }
+                Ok(Self::DstPort(PortRange::parse(parts[1])?))
+            }
+            "SRC-PORT" => {
+                if parts.len() != 2 {
+                    return Err(RuleError::InvalidSyntax(format!(
+                        "SRC-PORT matcher requires 2 fields: {trimmed}"
+                    )));
+                }
+                Ok(Self::SrcPort(PortRange::parse(parts[1])?))
+            }
+            "RULE-SET" => {
+                if parts.len() != 2 && parts.len() != 3 {
+                    return Err(RuleError::InvalidSyntax(format!(
+                        "RULE-SET matcher requires 2 or 3 fields: {trimmed}"
+                    )));
+                }
+                let provider = validate_provider_name(parts[1])?;
+                let no_resolve = match parts.get(2).copied() {
+                    None => false,
+                    Some("no-resolve") => true,
+                    Some(other) => {
+                        return Err(RuleError::InvalidSyntax(format!(
+                            "unknown RULE-SET option '{other}'"
+                        )));
+                    }
+                };
+                Ok(Self::RuleSet {
+                    provider,
+                    no_resolve,
+                })
+            }
+            other => Err(RuleError::UnknownRuleType(other.to_string())),
+        }
+    }
+
+    /// Collects all `RULE-SET` provider names referenced by this matcher.
+    pub fn collect_providers(&self, out: &mut Vec<String>) {
+        match self {
+            Self::RuleSet { provider, .. } => out.push(provider.clone()),
+            Self::And(subs) | Self::Or(subs) => {
+                for s in subs {
+                    s.collect_providers(out);
+                }
+            }
+            Self::Not(sub) => sub.collect_providers(out),
+            _ => {}
+        }
+    }
+
+    /// Returns `true` if this matcher may require DNS resolution on a domain target.
+    pub fn may_need_dns_resolution(&self) -> bool {
+        match self {
+            Self::IpCidr { no_resolve, .. } => !no_resolve,
+            Self::RuleSet { no_resolve, .. } => !no_resolve,
+            Self::And(subs) | Self::Or(subs) => subs.iter().any(|s| s.may_need_dns_resolution()),
+            Self::Not(sub) => sub.may_need_dns_resolution(),
+            _ => false,
+        }
+    }
+
+    /// Evaluates this matcher synchronously using already-resolved IPs (if any).
+    pub fn matches_sync(
+        &self,
+        ctx: &RuleEvalContext<'_>,
+        resolved_ips: Option<&[IpAddr]>,
+        parent_no_resolve: bool,
+    ) -> bool {
+        self.matches_with_providers(ctx, resolved_ips, parent_no_resolve, None)
+    }
+
+    fn matches_with_providers(
+        &self,
+        ctx: &RuleEvalContext<'_>,
+        resolved_ips: Option<&[IpAddr]>,
+        parent_no_resolve: bool,
+        providers: Option<&RuleProviderRegistry>,
+    ) -> bool {
+        match self {
+            Self::Domain(pattern) => match &ctx.target.host {
+                TargetHost::Domain(dom) => normalize_domain_for_match(dom) == *pattern,
+                TargetHost::Ip(_) => false,
+            },
+            Self::DomainSuffix(suffix) => match &ctx.target.host {
+                TargetHost::Domain(dom) => {
+                    domain_matches_suffix(&normalize_domain_for_match(dom), suffix)
+                }
+                TargetHost::Ip(_) => false,
+            },
+            Self::DomainKeyword(kw) => match &ctx.target.host {
+                TargetHost::Domain(dom) => normalize_domain_for_match(dom).contains(kw.as_str()),
+                TargetHost::Ip(_) => false,
+            },
+            Self::IpCidr { cidr, no_resolve } => match &ctx.target.host {
+                TargetHost::Ip(ip) => cidr_matches_ip(cidr, *ip),
+                TargetHost::Domain(_) => {
+                    if *no_resolve || parent_no_resolve {
+                        false
+                    } else {
+                        resolved_ips
+                            .is_some_and(|ips| ips.iter().any(|ip| cidr_matches_ip(cidr, *ip)))
+                    }
+                }
+            },
+            Self::SrcIpCidr(cidr) => ctx
+                .src_addr
+                .is_some_and(|src| cidr_matches_ip(cidr, src.ip())),
+            Self::Network(net) => ctx.network == *net,
+            Self::DstPort(range) => range.contains(ctx.target.port),
+            Self::SrcPort(range) => ctx.src_addr.is_some_and(|src| range.contains(src.port())),
+            Self::RuleSet {
+                provider,
+                no_resolve,
+            } => providers
+                .and_then(|reg| reg.get(provider))
+                .is_some_and(|entry| {
+                    entry
+                        .snapshot()
+                        .matches(ctx, resolved_ips, *no_resolve || parent_no_resolve)
+                }),
+            Self::And(subs) => subs
+                .iter()
+                .all(|s| s.matches_with_providers(ctx, resolved_ips, parent_no_resolve, providers)),
+            Self::Or(subs) => subs
+                .iter()
+                .any(|s| s.matches_with_providers(ctx, resolved_ips, parent_no_resolve, providers)),
+            Self::Not(sub) => {
+                !sub.matches_with_providers(ctx, resolved_ips, parent_no_resolve, providers)
+            }
+        }
+    }
+}
+
+impl fmt::Display for RuleMatcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Domain(p) => write!(f, "DOMAIN,{p}"),
+            Self::DomainSuffix(s) => write!(f, "DOMAIN-SUFFIX,{s}"),
+            Self::DomainKeyword(k) => write!(f, "DOMAIN-KEYWORD,{k}"),
+            Self::IpCidr { cidr, no_resolve } => {
+                if *no_resolve {
+                    write!(f, "IP-CIDR,{cidr},no-resolve")
+                } else {
+                    write!(f, "IP-CIDR,{cidr}")
+                }
+            }
+            Self::SrcIpCidr(c) => write!(f, "SRC-IP-CIDR,{c}"),
+            Self::Network(n) => write!(
+                f,
+                "NETWORK,{}",
+                match n {
+                    Network::Tcp => "tcp",
+                    Network::Udp => "udp",
+                }
+            ),
+            Self::DstPort(r) => write!(f, "DST-PORT,{r}"),
+            Self::SrcPort(r) => write!(f, "SRC-PORT,{r}"),
+            Self::RuleSet {
+                provider,
+                no_resolve,
+            } => {
+                if *no_resolve {
+                    write!(f, "RULE-SET,{provider},no-resolve")
+                } else {
+                    write!(f, "RULE-SET,{provider}")
+                }
+            }
+            Self::And(subs) => {
+                let inner: Vec<String> = subs.iter().map(|s| format!("({s})")).collect();
+                write!(f, "AND,({})", inner.join(","))
+            }
+            Self::Or(subs) => {
+                let inner: Vec<String> = subs.iter().map(|s| format!("({s})")).collect();
+                write!(f, "OR,({})", inner.join(","))
+            }
+            Self::Not(sub) => write!(f, "NOT,(({sub}))"),
+        }
+    }
+}
+
+fn validate_provider_name(raw: &str) -> Result<String, RuleError> {
+    let name = raw.trim();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(RuleError::InvalidSyntax(format!(
+            "invalid rule-provider name '{raw}'"
+        )));
+    }
+    Ok(name.to_string())
+}
+
+/// Splits a balanced outer parenthesized list `((A),(B),(C))` into its inner `RuleMatcher`s.
+fn parse_composite_sublist(raw: &str, depth: usize) -> Result<Vec<RuleMatcher>, RuleError> {
+    let s = raw.trim();
+    if !s.starts_with('(') || !s.ends_with(')') {
+        return Err(RuleError::InvalidSyntax(format!(
+            "composite rule condition must be enclosed in parentheses: {raw}"
+        )));
+    }
+    let inner = &s[1..s.len() - 1];
+    let mut subs = Vec::new();
+    let mut paren_depth = 0usize;
+    let mut start = None;
+
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '(' => {
+                if paren_depth == 0 {
+                    start = Some(idx + 1);
+                }
+                paren_depth += 1;
+            }
+            ')' => {
+                if paren_depth == 0 {
+                    return Err(RuleError::InvalidSyntax(format!(
+                        "unbalanced ')' in composite rule: {raw}"
+                    )));
+                }
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    let s_idx = start.take().unwrap();
+                    if subs.len() >= MAX_COMPOSITE_SUBRULES {
+                        return Err(RuleError::InvalidSyntax(format!(
+                            "composite rule exceeds maximum of {MAX_COMPOSITE_SUBRULES} sub-rules"
+                        )));
+                    }
+                    subs.push(RuleMatcher::parse_inner(&inner[s_idx..idx], depth)?);
+                }
+            }
+            ',' | ' ' | '\t' if paren_depth == 0 => {}
+            _ if paren_depth == 0 => {
+                return Err(RuleError::InvalidSyntax(format!(
+                    "unexpected character '{ch}' outside sub-rule parentheses: {raw}"
+                )));
+            }
+            _ => {}
+        }
+    }
+
+    if paren_depth != 0 {
+        return Err(RuleError::InvalidSyntax(format!(
+            "unclosed '(' in composite rule: {raw}"
+        )));
+    }
+    Ok(subs)
+}
+
+/// Splits `(<expr>),<policy>` at the comma immediately following the matching closing `)`.
+fn split_composite_rule_and_policy(rest: &str) -> Result<(&str, &str), RuleError> {
+    let s = rest.trim();
+    if !s.starts_with('(') {
+        return Err(RuleError::InvalidSyntax(format!(
+            "composite rule must start with '(': {rest}"
+        )));
+    }
+    let mut depth = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let expr = &s[..=idx];
+                    let after = s[idx + 1..].trim();
+                    let policy = after.strip_prefix(',').ok_or_else(|| {
+                        RuleError::InvalidSyntax(format!(
+                            "composite rule missing trailing ',<POLICY>': {rest}"
+                        ))
+                    })?;
+                    return Ok((expr, policy.trim()));
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(RuleError::InvalidSyntax(format!(
+        "unclosed '(' in composite rule: {rest}"
+    )))
+}
+
 /// A single routing rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rule {
@@ -281,6 +710,27 @@ pub enum Rule {
     DstPort { range: PortRange, policy: Policy },
     /// Source port or inclusive port range match (`1..=65535`).
     SrcPort { range: PortRange, policy: Policy },
+    /// Named rule-provider match (`RULE-SET,<provider>,<policy>[,no-resolve]`).
+    RuleSet {
+        provider: String,
+        no_resolve: bool,
+        policy: Policy,
+    },
+    /// Composite logical AND rule (`AND,((...),(...)),<policy>`).
+    And {
+        sub_rules: Vec<RuleMatcher>,
+        policy: Policy,
+    },
+    /// Composite logical OR rule (`OR,((...),(...)),<policy>`).
+    Or {
+        sub_rules: Vec<RuleMatcher>,
+        policy: Policy,
+    },
+    /// Composite logical NOT rule (`NOT,((...)),<policy>`).
+    Not {
+        sub_rule: Box<RuleMatcher>,
+        policy: Policy,
+    },
     /// Explicit catch-all default rule (must be last).
     Match { policy: Policy },
 }
@@ -300,6 +750,44 @@ impl Rule {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return Err(RuleError::EmptyRule);
+        }
+
+        // Composite rules contain commas inside parenthesized sub-rules; parse before splitting.
+        if let Some(rest) = trimmed.strip_prefix("AND,") {
+            let (expr, pol_str) = split_composite_rule_and_policy(rest)?;
+            let sub_rules = parse_composite_sublist(expr, 1)?;
+            if sub_rules.len() < 2 {
+                return Err(RuleError::InvalidSyntax(
+                    "AND rule requires at least 2 sub-rules".to_string(),
+                ));
+            }
+            let policy = Policy::from_str(pol_str)?;
+            return Ok(Self::And { sub_rules, policy });
+        }
+        if let Some(rest) = trimmed.strip_prefix("OR,") {
+            let (expr, pol_str) = split_composite_rule_and_policy(rest)?;
+            let sub_rules = parse_composite_sublist(expr, 1)?;
+            if sub_rules.len() < 2 {
+                return Err(RuleError::InvalidSyntax(
+                    "OR rule requires at least 2 sub-rules".to_string(),
+                ));
+            }
+            let policy = Policy::from_str(pol_str)?;
+            return Ok(Self::Or { sub_rules, policy });
+        }
+        if let Some(rest) = trimmed.strip_prefix("NOT,") {
+            let (expr, pol_str) = split_composite_rule_and_policy(rest)?;
+            let sub_rules = parse_composite_sublist(expr, 1)?;
+            if sub_rules.len() != 1 {
+                return Err(RuleError::InvalidSyntax(
+                    "NOT rule requires exactly 1 sub-rule".to_string(),
+                ));
+            }
+            let policy = Policy::from_str(pol_str)?;
+            return Ok(Self::Not {
+                sub_rule: Box::new(sub_rules.into_iter().next().unwrap()),
+                policy,
+            });
         }
 
         let parts: Vec<&str> = trimmed.split(',').map(|p| p.trim()).collect();
@@ -412,6 +900,29 @@ impl Rule {
                 let policy = Policy::from_str(parts[2])?;
                 Ok(Self::SrcPort { range, policy })
             }
+            "RULE-SET" => {
+                if parts.len() != 3 && parts.len() != 4 {
+                    return Err(RuleError::InvalidSyntax(format!(
+                        "RULE-SET rule requires 3 or 4 fields (RULE-SET,<provider>,<policy>[,no-resolve]): {trimmed}"
+                    )));
+                }
+                let provider = validate_provider_name(parts[1])?;
+                let policy = Policy::from_str(parts[2])?;
+                let no_resolve = match parts.get(3).copied() {
+                    None => false,
+                    Some("no-resolve") => true,
+                    Some(other) => {
+                        return Err(RuleError::InvalidSyntax(format!(
+                            "unknown RULE-SET option '{other}' (expected 'no-resolve')"
+                        )));
+                    }
+                };
+                Ok(Self::RuleSet {
+                    provider,
+                    no_resolve,
+                    policy,
+                })
+            }
             "MATCH" => {
                 if parts.len() != 2 {
                     return Err(RuleError::InvalidSyntax(format!(
@@ -436,7 +947,25 @@ impl Rule {
             | Self::Network { policy, .. }
             | Self::DstPort { policy, .. }
             | Self::SrcPort { policy, .. }
+            | Self::RuleSet { policy, .. }
+            | Self::And { policy, .. }
+            | Self::Or { policy, .. }
+            | Self::Not { policy, .. }
             | Self::Match { policy } => policy,
+        }
+    }
+
+    /// Appends all `RULE-SET` provider names referenced by this rule (including nested composite rules).
+    pub fn referenced_providers(&self, out: &mut Vec<String>) {
+        match self {
+            Self::RuleSet { provider, .. } => out.push(provider.clone()),
+            Self::And { sub_rules, .. } | Self::Or { sub_rules, .. } => {
+                for s in sub_rules {
+                    s.collect_providers(out);
+                }
+            }
+            Self::Not { sub_rule, .. } => sub_rule.collect_providers(out),
+            _ => {}
         }
     }
 }
@@ -470,6 +999,26 @@ impl fmt::Display for Rule {
             }
             Self::DstPort { range, policy } => write!(f, "DST-PORT,{range},{policy}"),
             Self::SrcPort { range, policy } => write!(f, "SRC-PORT,{range},{policy}"),
+            Self::RuleSet {
+                provider,
+                no_resolve,
+                policy,
+            } => {
+                if *no_resolve {
+                    write!(f, "RULE-SET,{provider},{policy},no-resolve")
+                } else {
+                    write!(f, "RULE-SET,{provider},{policy}")
+                }
+            }
+            Self::And { sub_rules, policy } => {
+                let inner: Vec<String> = sub_rules.iter().map(|s| format!("({s})")).collect();
+                write!(f, "AND,({}),{policy}", inner.join(","))
+            }
+            Self::Or { sub_rules, policy } => {
+                let inner: Vec<String> = sub_rules.iter().map(|s| format!("({s})")).collect();
+                write!(f, "OR,({}),{policy}", inner.join(","))
+            }
+            Self::Not { sub_rule, policy } => write!(f, "NOT,(({sub_rule})),{policy}"),
             Self::Match { policy } => write!(f, "MATCH,{policy}"),
         }
     }
@@ -487,11 +1036,20 @@ pub struct RuleMatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleSet {
     rules: Vec<Rule>,
+    providers: Arc<RuleProviderRegistry>,
 }
 
 impl RuleSet {
-    /// Creates a validated `RuleSet`.
+    /// Creates a validated `RuleSet` with an empty provider registry.
     pub fn new(rules: Vec<Rule>) -> Result<Self, RuleError> {
+        Self::with_providers(rules, Arc::new(RuleProviderRegistry::new()))
+    }
+
+    /// Creates a validated `RuleSet` bound to `providers` for `RULE-SET` evaluation.
+    pub fn with_providers(
+        rules: Vec<Rule>,
+        providers: Arc<RuleProviderRegistry>,
+    ) -> Result<Self, RuleError> {
         if rules.is_empty() {
             return Err(RuleError::EmptyRuleSet);
         }
@@ -504,7 +1062,7 @@ impl RuleSet {
         if !matches!(rules[last_idx], Rule::Match { .. }) {
             return Err(RuleError::MissingFinalMatch);
         }
-        Ok(Self { rules })
+        Ok(Self { rules, providers })
     }
 
     /// Returns a default `RuleSet` that sends all traffic to `DIRECT`.
@@ -513,7 +1071,13 @@ impl RuleSet {
             rules: vec![Rule::Match {
                 policy: Policy::Direct,
             }],
+            providers: Arc::new(RuleProviderRegistry::new()),
         }
+    }
+
+    /// Returns the rule-provider registry associated with this rule set.
+    pub fn providers(&self) -> &Arc<RuleProviderRegistry> {
+        &self.providers
     }
 
     /// Returns the ordered rules slice.
@@ -681,6 +1245,124 @@ impl RuleSet {
                                 dns_resolved,
                             };
                         }
+                    }
+                }
+                Rule::RuleSet {
+                    provider,
+                    no_resolve,
+                    policy,
+                } => {
+                    if let Some(entry) = self.providers.get(provider) {
+                        let compiled = entry.snapshot();
+                        if matches!(target.host, TargetHost::Domain(_))
+                            && !*no_resolve
+                            && compiled.has_ip_rules()
+                            && resolved_ips.is_none()
+                        {
+                            if let TargetHost::Domain(dom) = &target.host {
+                                dns_resolved = true;
+                                let looked_up = resolver
+                                    .resolve_ips(dom, ResolvePurpose::RuleEvaluation)
+                                    .await
+                                    .unwrap_or_default();
+                                resolved_ips = Some(looked_up);
+                            }
+                        }
+                        if compiled.matches(ctx, resolved_ips.as_deref(), *no_resolve) {
+                            return RuleMatch {
+                                policy: policy.clone(),
+                                matched_rule: rule.to_string(),
+                                dns_resolved,
+                            };
+                        }
+                    }
+                }
+                Rule::And { sub_rules, policy } => {
+                    if matches!(target.host, TargetHost::Domain(_))
+                        && resolved_ips.is_none()
+                        && sub_rules.iter().any(|s| s.may_need_dns_resolution())
+                    {
+                        if let TargetHost::Domain(dom) = &target.host {
+                            dns_resolved = true;
+                            resolved_ips = Some(
+                                resolver
+                                    .resolve_ips(dom, ResolvePurpose::RuleEvaluation)
+                                    .await
+                                    .unwrap_or_default(),
+                            );
+                        }
+                    }
+                    if sub_rules.iter().all(|s| {
+                        s.matches_with_providers(
+                            ctx,
+                            resolved_ips.as_deref(),
+                            false,
+                            Some(&self.providers),
+                        )
+                    }) {
+                        return RuleMatch {
+                            policy: policy.clone(),
+                            matched_rule: rule.to_string(),
+                            dns_resolved,
+                        };
+                    }
+                }
+                Rule::Or { sub_rules, policy } => {
+                    if matches!(target.host, TargetHost::Domain(_))
+                        && resolved_ips.is_none()
+                        && sub_rules.iter().any(|s| s.may_need_dns_resolution())
+                    {
+                        if let TargetHost::Domain(dom) = &target.host {
+                            dns_resolved = true;
+                            resolved_ips = Some(
+                                resolver
+                                    .resolve_ips(dom, ResolvePurpose::RuleEvaluation)
+                                    .await
+                                    .unwrap_or_default(),
+                            );
+                        }
+                    }
+                    if sub_rules.iter().any(|s| {
+                        s.matches_with_providers(
+                            ctx,
+                            resolved_ips.as_deref(),
+                            false,
+                            Some(&self.providers),
+                        )
+                    }) {
+                        return RuleMatch {
+                            policy: policy.clone(),
+                            matched_rule: rule.to_string(),
+                            dns_resolved,
+                        };
+                    }
+                }
+                Rule::Not { sub_rule, policy } => {
+                    if matches!(target.host, TargetHost::Domain(_))
+                        && resolved_ips.is_none()
+                        && sub_rule.may_need_dns_resolution()
+                    {
+                        if let TargetHost::Domain(dom) = &target.host {
+                            dns_resolved = true;
+                            resolved_ips = Some(
+                                resolver
+                                    .resolve_ips(dom, ResolvePurpose::RuleEvaluation)
+                                    .await
+                                    .unwrap_or_default(),
+                            );
+                        }
+                    }
+                    if !sub_rule.matches_with_providers(
+                        ctx,
+                        resolved_ips.as_deref(),
+                        false,
+                        Some(&self.providers),
+                    ) {
+                        return RuleMatch {
+                            policy: policy.clone(),
+                            matched_rule: rule.to_string(),
+                            dns_resolved,
+                        };
                     }
                 }
                 Rule::Match { policy } => {

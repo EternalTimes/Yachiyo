@@ -11,7 +11,9 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
-use yachiyo_core::{Config, ConfigError, DiagnosticsTracker, OutboundRegistry, Resolver};
+use yachiyo_core::{
+    Config, ConfigError, DiagnosticsTracker, OutboundRegistry, Resolver, RuleProviderRegistry,
+};
 use yachiyo_inbound::RuntimeSnapshot;
 
 use crate::args::RuntimeConfig;
@@ -145,10 +147,23 @@ impl Drop for HealthCheckGuard {
 pub fn spawn_generation_health_checks(
     outbounds: &Arc<OutboundRegistry>,
     resolver: &Arc<Resolver>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> HealthCheckGuard {
+    let empty_providers = Arc::new(RuleProviderRegistry::new());
+    spawn_generation_background_tasks(outbounds, &empty_providers, resolver, shutdown_rx)
+}
+
+/// Spawns generation-scoped health checks and HTTPS rule-provider refresh tasks.
+pub fn spawn_generation_background_tasks(
+    outbounds: &Arc<OutboundRegistry>,
+    rule_providers: &Arc<RuleProviderRegistry>,
+    resolver: &Arc<Resolver>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> HealthCheckGuard {
     let (hc_tx, hc_rx) = watch::channel(*shutdown_rx.borrow());
-    let handles = outbounds.spawn_health_checks_with_resolver(hc_rx, Arc::clone(resolver));
+    let mut handles =
+        outbounds.spawn_health_checks_with_resolver(hc_rx.clone(), Arc::clone(resolver));
+    handles.extend(rule_providers.spawn_refresh_tasks(hc_rx, Arc::clone(resolver)));
     if handles.is_empty() {
         return HealthCheckGuard {
             stop_tx: None,
@@ -213,13 +228,18 @@ pub fn spawn_sighup_reloader(
                     match reload_from_file(&config_path, &baseline, &snapshot_tx) {
                         Ok(generation) => {
                             diagnostics.set_config_generation(generation);
-                            let (current_outbounds, current_resolver) = {
+                            let (current_outbounds, current_providers, current_resolver) = {
                                 let snap = snapshot_tx.borrow();
-                                (Arc::clone(&snap.outbounds), Arc::clone(&snap.resolver))
+                                (
+                                    Arc::clone(&snap.outbounds),
+                                    Arc::clone(snap.rules.providers()),
+                                    Arc::clone(&snap.resolver),
+                                )
                             };
                             drop(active_hc_guard);
-                            active_hc_guard = spawn_generation_health_checks(
+                            active_hc_guard = spawn_generation_background_tasks(
                                 &current_outbounds,
+                                &current_providers,
                                 &current_resolver,
                                 shutdown_rx.clone(),
                             );

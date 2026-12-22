@@ -23,6 +23,7 @@ use tokio_rustls::TlsConnector;
 use crate::address::{TargetAddr, TargetHost};
 use crate::forward::OutboundStream;
 use crate::outbound::DirectDialer;
+use crate::reality::{RealityConfig, RealityStream};
 use crate::resolver::{ResolvePurpose, Resolver};
 use crate::transport_ws::{WsStream, WsTransportConfig};
 
@@ -164,6 +165,8 @@ pub struct VlessOutboundConfig {
     pub allow_tls12: bool,
     /// Optional RFC 6455 WebSocket transport layered over TLS.
     pub ws: Option<WsTransportConfig>,
+    /// Optional XTLS REALITY authentication config (mutually exclusive with standard TLS CA options).
+    pub reality: Option<RealityConfig>,
     /// Cached TLS client configuration (TLS 1.3-only default + `X25519MLKEM768` PQ hybrid).
     pub tls_config: Arc<rustls::ClientConfig>,
 }
@@ -179,6 +182,7 @@ impl fmt::Debug for VlessOutboundConfig {
             .field("skip_cert_verify", &self.skip_cert_verify)
             .field("allow_tls12", &self.allow_tls12)
             .field("ws", &self.ws)
+            .field("reality", &self.reality)
             .finish()
     }
 }
@@ -193,6 +197,7 @@ impl PartialEq for VlessOutboundConfig {
             && self.skip_cert_verify == other.skip_cert_verify
             && self.allow_tls12 == other.allow_tls12
             && self.ws == other.ws
+            && self.reality == other.reality
     }
 }
 impl Eq for VlessOutboundConfig {}
@@ -401,6 +406,43 @@ impl VlessDialer {
             .dial(&cfg.server)
             .await?;
 
+        let header = encode_vless_request_header(&cfg.uuid, cmd, target, initial_data)?;
+
+        if let Some(ref reality_cfg) = cfg.reality {
+            let sni_str = cfg.sni.as_deref().unwrap_or(&default_ws_host);
+            let reality_stream =
+                RealityStream::connect(tcp_stream, sni_str, reality_cfg, &cfg.alpn, deadline)
+                    .await?;
+            if let Some(ref ws_cfg) = cfg.ws {
+                let mut ws_stream =
+                    WsStream::connect(reality_stream, ws_cfg, &default_ws_host, deadline).await?;
+                tokio::time::timeout_at(deadline, ws_stream.write_all(&header))
+                    .await
+                    .map_err(|_| {
+                        Error::new(ErrorKind::TimedOut, "sending VLESS header timed out")
+                    })??;
+                tokio::time::timeout_at(deadline, ws_stream.flush())
+                    .await
+                    .map_err(|_| {
+                        Error::new(ErrorKind::TimedOut, "flushing VLESS header timed out")
+                    })??;
+                return Ok(OutboundStream::boxed(VlessStream::new(ws_stream)));
+            } else {
+                let mut reality_stream = reality_stream;
+                tokio::time::timeout_at(deadline, reality_stream.write_all(&header))
+                    .await
+                    .map_err(|_| {
+                        Error::new(ErrorKind::TimedOut, "sending VLESS header timed out")
+                    })??;
+                tokio::time::timeout_at(deadline, reality_stream.flush())
+                    .await
+                    .map_err(|_| {
+                        Error::new(ErrorKind::TimedOut, "flushing VLESS header timed out")
+                    })??;
+                return Ok(OutboundStream::boxed(VlessStream::new(reality_stream)));
+            }
+        }
+
         let connector = TlsConnector::from(Arc::clone(&cfg.tls_config));
         let tls_stream =
             tokio::time::timeout_at(deadline, connector.connect(server_name, tcp_stream))
@@ -420,8 +462,6 @@ impl VlessDialer {
                         format!("VLESS TLS handshake to {} failed: {e}", cfg.server),
                     )
                 })?;
-
-        let header = encode_vless_request_header(&cfg.uuid, cmd, target, initial_data)?;
 
         if let Some(ref ws_cfg) = cfg.ws {
             let mut ws_stream =
