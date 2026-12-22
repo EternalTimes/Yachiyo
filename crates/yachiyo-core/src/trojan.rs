@@ -20,6 +20,7 @@ use crate::address::{TargetAddr, TargetHost};
 use crate::forward::OutboundStream;
 use crate::outbound::DirectDialer;
 use crate::resolver::{ResolvePurpose, Resolver};
+use crate::transport_ws::{WsStream, WsTransportConfig};
 
 // ============================================================================
 // 1. Pure Rust SHA-224 (FIPS PUB 180-4 standard)
@@ -518,6 +519,8 @@ pub struct TrojanOutboundConfig {
     pub skip_cert_verify: bool,
     /// Whether to explicitly permit modern ECDHE+AEAD TLS 1.2 in addition to TLS 1.3 (default: false).
     pub allow_tls12: bool,
+    /// Optional RFC 6455 WebSocket transport layered over TLS.
+    pub ws: Option<WsTransportConfig>,
     /// Cached TLS client configuration.
     pub tls_config: Arc<rustls::ClientConfig>,
 }
@@ -533,6 +536,7 @@ impl fmt::Debug for TrojanOutboundConfig {
             .field("ca_cert", &self.ca_cert)
             .field("skip_cert_verify", &self.skip_cert_verify)
             .field("allow_tls12", &self.allow_tls12)
+            .field("ws", &self.ws)
             .finish()
     }
 }
@@ -547,6 +551,7 @@ impl PartialEq for TrojanOutboundConfig {
             && self.ca_cert == other.ca_cert
             && self.skip_cert_verify == other.skip_cert_verify
             && self.allow_tls12 == other.allow_tls12
+            && self.ws == other.ws
     }
 }
 impl Eq for TrojanOutboundConfig {}
@@ -555,34 +560,38 @@ impl Eq for TrojanOutboundConfig {}
 pub struct TrojanDialer;
 
 impl TrojanDialer {
-    async fn connect_tls_with_header(
+    async fn connect_transport_with_header(
         cfg: &TrojanOutboundConfig,
         cmd: u8,
         target: &TargetAddr,
         connect_timeout: Duration,
         initial_data: Option<&[u8]>,
         resolver: Arc<Resolver>,
-    ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, std::io::Error> {
+    ) -> Result<OutboundStream, std::io::Error> {
         let deadline = Instant::now() + connect_timeout;
 
         // 1. Resolve ServerName (custom SNI > domain fallback > IP fallback)
-        let server_name = match &cfg.sni {
-            Some(sni) => ServerName::try_from(sni.clone()).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("invalid SNI '{sni}': {e}"),
-                )
-            })?,
+        let (server_name, default_ws_host) = match &cfg.sni {
+            Some(sni) => {
+                let sn = ServerName::try_from(sni.clone()).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("invalid SNI '{sni}': {e}"),
+                    )
+                })?;
+                (sn, sni.clone())
+            }
             None => match &cfg.server.host {
                 TargetHost::Domain(domain) => {
-                    ServerName::try_from(domain.clone()).map_err(|e| {
+                    let sn = ServerName::try_from(domain.clone()).map_err(|e| {
                         std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
                             format!("invalid server domain '{domain}': {e}"),
                         )
-                    })?
+                    })?;
+                    (sn, domain.clone())
                 }
-                TargetHost::Ip(ip) => ServerName::IpAddress((*ip).into()),
+                TargetHost::Ip(ip) => (ServerName::IpAddress((*ip).into()), ip.to_string()),
             },
         };
 
@@ -611,7 +620,7 @@ impl TrojanDialer {
             ));
         }
         let connector = TlsConnector::from(Arc::clone(&cfg.tls_config));
-        let mut tls_stream =
+        let tls_stream =
             tokio::time::timeout_at(deadline, connector.connect(server_name, tcp_stream))
                 .await
                 .map_err(|_| {
@@ -633,25 +642,48 @@ impl TrojanDialer {
         // 4. Encode Trojan header [56-hex SHA224]\r\n[CMD][ATYP][DST.ADDR][DST.PORT]\r\n[Initial Data]
         let header = encode_trojan_header_with_cmd(&cfg.sha224_hex, cmd, target, initial_data)?;
 
-        // 5. Send Trojan header with remaining budget
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "connect timeout exceeded before sending Trojan header",
-            ));
-        }
-        tokio::time::timeout_at(deadline, tls_stream.write_all(&header))
-            .await
-            .map_err(|_| {
-                std::io::Error::new(
+        // 5. Optional WebSocket transport upgrade + send Trojan header with remaining budget
+        if let Some(ref ws_cfg) = cfg.ws {
+            let mut ws_stream =
+                WsStream::connect(tls_stream, ws_cfg, &default_ws_host, deadline).await?;
+            tokio::time::timeout_at(deadline, ws_stream.write_all(&header))
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "sending Trojan header timed out",
+                    )
+                })??;
+            tokio::time::timeout_at(deadline, ws_stream.flush())
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "flushing Trojan header timed out",
+                    )
+                })??;
+            Ok(OutboundStream::boxed(ws_stream))
+        } else {
+            let mut tls_stream = tls_stream;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    "sending Trojan header timed out",
-                )
-            })??;
+                    "connect timeout exceeded before sending Trojan header",
+                ));
+            }
+            tokio::time::timeout_at(deadline, tls_stream.write_all(&header))
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "sending Trojan header timed out",
+                    )
+                })??;
 
-        tls_stream.flush().await?;
-        Ok(tls_stream)
+            tls_stream.flush().await?;
+            Ok(OutboundStream::Tls(Box::new(tls_stream)))
+        }
     }
 
     /// Dials the upstream Trojan server, completes the TLS handshake, transmits the
@@ -680,7 +712,7 @@ impl TrojanDialer {
         initial_data: Option<&[u8]>,
         resolver: Arc<Resolver>,
     ) -> Result<OutboundStream, std::io::Error> {
-        let tls_stream = Self::connect_tls_with_header(
+        Self::connect_transport_with_header(
             cfg,
             TROJAN_CMD_CONNECT,
             target,
@@ -688,16 +720,15 @@ impl TrojanDialer {
             initial_data,
             resolver,
         )
-        .await?;
-        Ok(OutboundStream::Tls(Box::new(tls_stream)))
+        .await
     }
 
-    /// Dials the upstream Trojan server with `UDP ASSOCIATE` (`0x03`) and returns the framed TLS stream.
+    /// Dials the upstream Trojan server with `UDP ASSOCIATE` (`0x03`) and returns the framed stream.
     pub async fn dial_udp(
         cfg: &TrojanOutboundConfig,
         initial_target: &TargetAddr,
         connect_timeout: Duration,
-    ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, std::io::Error> {
+    ) -> Result<OutboundStream, std::io::Error> {
         Self::dial_udp_with_resolver(
             cfg,
             initial_target,
@@ -713,8 +744,8 @@ impl TrojanDialer {
         initial_target: &TargetAddr,
         connect_timeout: Duration,
         resolver: Arc<Resolver>,
-    ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, std::io::Error> {
-        Self::connect_tls_with_header(
+    ) -> Result<OutboundStream, std::io::Error> {
+        Self::connect_transport_with_header(
             cfg,
             TROJAN_CMD_UDP_ASSOCIATE,
             initial_target,
@@ -835,6 +866,7 @@ mod tests {
             ca_cert: None,
             skip_cert_verify: true,
             allow_tls12: false,
+            ws: None,
             tls_config,
         };
 

@@ -22,6 +22,8 @@ use crate::resolver::{
 use crate::rule::{Policy, Rule, RuleError, RuleSet};
 use crate::shadowsocks::{ShadowsocksCipher, ShadowsocksOutboundConfig};
 use crate::socks5_outbound::{Socks5Auth, Socks5OutboundConfig};
+use crate::transport_ws::WsTransportConfig;
+use crate::vless::{VlessOutboundConfig, VlessUuid};
 
 /// Supported native configuration schema version.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
@@ -180,6 +182,23 @@ fn default_dns_prefer_ipv4() -> bool {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+enum RawTransportConfig {
+    Ws {
+        #[serde(default = "default_ws_path")]
+        path: String,
+        #[serde(default)]
+        host: Option<String>,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+    },
+}
+
+fn default_ws_path() -> String {
+    "/".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 enum RawOutboundConfig {
     Socks5 {
         server: String,
@@ -208,11 +227,29 @@ enum RawOutboundConfig {
         skip_cert_verify: bool,
         #[serde(default)]
         allow_tls12: bool,
+        #[serde(default)]
+        transport: Option<RawTransportConfig>,
     },
     Shadowsocks {
         server: String,
         cipher: String,
         password: String,
+    },
+    Vless {
+        server: String,
+        uuid: String,
+        #[serde(default)]
+        sni: Option<String>,
+        #[serde(default)]
+        alpn: Vec<String>,
+        #[serde(default)]
+        ca_cert: Option<String>,
+        #[serde(default)]
+        skip_cert_verify: bool,
+        #[serde(default)]
+        allow_tls12: bool,
+        #[serde(default)]
+        transport: Option<RawTransportConfig>,
     },
     Selector {
         outbounds: Vec<String>,
@@ -532,7 +569,8 @@ impl Config {
                 RawOutboundConfig::Socks5 { .. }
                 | RawOutboundConfig::Http { .. }
                 | RawOutboundConfig::Trojan { .. }
-                | RawOutboundConfig::Shadowsocks { .. } => {
+                | RawOutboundConfig::Shadowsocks { .. }
+                | RawOutboundConfig::Vless { .. } => {
                     continue;
                 }
                 RawOutboundConfig::Selector { outbounds, .. }
@@ -742,6 +780,7 @@ impl Config {
                     ca_cert,
                     skip_cert_verify,
                     allow_tls12,
+                    transport,
                 } => {
                     let server_addr: TargetAddr =
                         server.parse().map_err(|e| ConfigError::InvalidOutbound {
@@ -768,6 +807,19 @@ impl Config {
                             });
                         }
                     }
+                    let ws = match transport {
+                        Some(RawTransportConfig::Ws {
+                            path,
+                            host,
+                            headers,
+                        }) => Some(WsTransportConfig::new(path, host, headers).map_err(
+                            |reason| ConfigError::InvalidOutbound {
+                                name: name.clone(),
+                                reason,
+                            },
+                        )?),
+                        None => None,
+                    };
                     let (ca_cert_path, custom_ca_certs) = match ca_cert {
                         Some(path_str) => {
                             if path_str.is_empty() {
@@ -792,7 +844,11 @@ impl Config {
                         None => (None, Vec::new()),
                     };
                     let alpn = if alpn.is_empty() {
-                        vec!["h2".to_string(), "http/1.1".to_string()]
+                        if ws.is_some() {
+                            vec!["http/1.1".to_string()]
+                        } else {
+                            vec!["h2".to_string(), "http/1.1".to_string()]
+                        }
                     } else {
                         alpn
                     };
@@ -819,6 +875,7 @@ impl Config {
                             ca_cert: ca_cert_path,
                             skip_cert_verify,
                             allow_tls12,
+                            ws,
                             tls_config,
                         }),
                     );
@@ -846,6 +903,112 @@ impl Config {
                             reason,
                         })?;
                     outbounds.insert(name, OutboundTarget::Shadowsocks(cfg));
+                }
+                RawOutboundConfig::Vless {
+                    server,
+                    uuid,
+                    sni,
+                    alpn,
+                    ca_cert,
+                    skip_cert_verify,
+                    allow_tls12,
+                    transport,
+                } => {
+                    let server_addr: TargetAddr =
+                        server.parse().map_err(|e| ConfigError::InvalidOutbound {
+                            name: name.clone(),
+                            reason: format!("invalid server address '{server}': {e}"),
+                        })?;
+                    if server_addr.port == 0 {
+                        return Err(ConfigError::InvalidOutbound {
+                            name,
+                            reason: "server port cannot be 0".to_string(),
+                        });
+                    }
+                    let parsed_uuid: VlessUuid =
+                        uuid.parse()
+                            .map_err(|reason| ConfigError::InvalidOutbound {
+                                name: name.clone(),
+                                reason,
+                            })?;
+                    if let Some(ref s) = sni {
+                        if s.is_empty() {
+                            return Err(ConfigError::InvalidOutbound {
+                                name,
+                                reason: "sni cannot be empty if specified".to_string(),
+                            });
+                        }
+                    }
+                    let ws = match transport {
+                        Some(RawTransportConfig::Ws {
+                            path,
+                            host,
+                            headers,
+                        }) => Some(WsTransportConfig::new(path, host, headers).map_err(
+                            |reason| ConfigError::InvalidOutbound {
+                                name: name.clone(),
+                                reason,
+                            },
+                        )?),
+                        None => None,
+                    };
+                    let (ca_cert_path, custom_ca_certs) = match ca_cert {
+                        Some(path_str) => {
+                            if path_str.is_empty() {
+                                return Err(ConfigError::InvalidOutbound {
+                                    name,
+                                    reason: "ca_cert cannot be empty if specified".to_string(),
+                                });
+                            }
+                            let p = std::path::PathBuf::from(&path_str);
+                            let certs =
+                                crate::trojan::load_ca_certs_from_file(&p).map_err(|e| {
+                                    ConfigError::InvalidOutbound {
+                                        name: name.clone(),
+                                        reason: format!(
+                                            "failed to load ca_cert '{}': {e}",
+                                            p.display()
+                                        ),
+                                    }
+                                })?;
+                            (Some(p), certs)
+                        }
+                        None => (None, Vec::new()),
+                    };
+                    let alpn = if alpn.is_empty() {
+                        if ws.is_some() {
+                            vec!["http/1.1".to_string()]
+                        } else {
+                            vec!["h2".to_string(), "http/1.1".to_string()]
+                        }
+                    } else {
+                        alpn
+                    };
+                    let tls_config = crate::tls::build_tls_client_config_with_options(
+                        &alpn,
+                        skip_cert_verify,
+                        allow_tls12,
+                        &custom_ca_certs,
+                    )
+                    .map_err(|e| ConfigError::InvalidOutbound {
+                        name: name.clone(),
+                        reason: format!("failed to build TLS client configuration: {e}"),
+                    })?;
+
+                    outbounds.insert(
+                        name,
+                        OutboundTarget::Vless(VlessOutboundConfig {
+                            server: server_addr,
+                            uuid: parsed_uuid,
+                            sni,
+                            alpn,
+                            ca_cert: ca_cert_path,
+                            skip_cert_verify,
+                            allow_tls12,
+                            ws,
+                            tls_config,
+                        }),
+                    );
                 }
                 RawOutboundConfig::Selector {
                     outbounds: candidates,
