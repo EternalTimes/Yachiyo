@@ -23,6 +23,7 @@
 | `logging` | object | 否 | `level: "info"` | 日志级别配置 |
 | `dns` | object | 否 | 省略时沿用系统解析器 | 独立 DNS 解析策略（M3.2，真实 IP 模式） |
 | `outbounds` | `Map<string, object>` | 否 | `{}` | 命名出站节点定义（键为策略名） |
+| `rule_providers` | `Map<string, object>` | 否 | `{}` | 命名规则集提供者（`file` / 受控 `https`） |
 | `rules` | `Vec<string>` | 是 | — | 顺序规则列表，末尾必须为 `MATCH,<POLICY>` |
 
 ### `listeners`
@@ -104,6 +105,7 @@
     - `server`（必填，`string`）：上游 VLESS 服务端地址（`host:port` 或 `[ipv6]:port`，端口范围 `1..=65535`）。
     - `uuid`（必填，`string`）：标准 36 字符连字符 UUID 或 32 字符十六进制 UUID（日志与 `Debug` 输出严格脱敏为 `[REDACTED_UUID]`）。
     - `sni` / `alpn` / `ca_cert` / `skip_cert_verify` / `allow_tls12` / `transport`：语义与 `type: trojan` 完全一致（支持 `transport: { type: ws, path, host, headers }`，启用 WebSocket 且未显式指定 `alpn` 时默认协商 `["http/1.1"]`）。
+    - `reality`（可选，object，M4.6）：纯 Rust XTLS REALITY TLS 1.3 认证配置（`public_key` 32 字节 Base64/Base64URL X25519 公钥，可选 `short_id` 0..=16 位偶长度 hex）；启用时必须显式提供 `sni`，且禁止与 `ca_cert`、`skip_cert_verify: true` 或 `allow_tls12: true` 混用。
   - `type: selector`（选择策略组）：静态或手动选择候选节点。
     - `outbounds`（必填，`Vec<string>`）：非空候选出站列表（可引用其他已定义的出站节点或 `DIRECT` / `REJECT`）。
     - `selected`（可选，`string`）：初始激活的目标（若省略则默认取 `outbounds` 首项；若指定则必须存在于 `outbounds` 列表中）。
@@ -119,6 +121,12 @@
     - `interval_secs`（可选，`u64`，默认 `300`，必须 `> 0`）：探针执行间隔秒数。
     - `timeout_secs`（可选，`u64`，默认 `5`，必须 `> 0`）：单次探活超时秒数。
 - 依赖图与环路约束：出站组之间允许嵌套引用，但严禁形成环路（例如 A -> B -> A）或自引用，配置校验阶段会执行拓扑检测并在发现环路时立即拒绝。
+
+### `rule_providers`（M4.4 规则集提供者）
+
+以 `<name>: <provider_config>` 映射定义命名规则集，供 `RULE-SET,<name>,<POLICY>[,no-resolve]` 或复合规则引用：
+- `type: file`：本地静态规则文件（`behavior: domain | ipcidr | classical`，`format: text | yaml`，`path`，单文件上限 8 MiB / 200,000 条）。
+- `type: http`：受控 HTTPS 远端规则集（**仅允许 `https://`**，默认严格 TLS 1.3 证书校验，可选 `ca_cert` / `skip_cert_verify` / 本地缓存 `path` / `interval_secs` / `timeout_secs`；刷新失败自动保留上次有效快照，严禁脚本执行）。
 
 ## 3. 规则语义与求值顺序
 
@@ -142,7 +150,9 @@
 6. `NETWORK,<tcp|udp>,<POLICY>`（M3.3）：按传输层协议（`tcp` 或 `udp`，大小写不敏感）匹配。
 7. `DST-PORT,<port|start-end>,<POLICY>`（M3.3）：按目标单端口（如 `443`）或闭区间（如 `8000-8080`，`1..=65535`）匹配。
 8. `SRC-PORT,<port|start-end>,<POLICY>`（M3.3）：按入站客户端源端口或闭区间匹配。
-9. `MATCH,<POLICY>`：显式默认动作，必须位于规则列表末尾。
+9. `RULE-SET,<provider>,<POLICY>[,no-resolve]`（M4.4）：匹配 `rule_providers` 中定义的规则集（域名采用反转标签 Trie 索引，IP 采用 CIDR 集合；`no-resolve` 跳过域名 DNS 解析）。
+10. `AND,((<matcher1>),(<matcher2>),...),<POLICY>` / `OR,(...),<POLICY>` / `NOT,((<matcher>)),<POLICY>`（M4.4）：复合逻辑规则，支持嵌套上述基础匹配器与 `RULE-SET`（嵌套深度上限 8 层、单组子规则上限 32 条）。
+11. `MATCH,<POLICY>`：显式默认动作，必须位于规则列表末尾。
 
 ## 4. CLI 用法与配置快照重载
 
@@ -164,5 +174,7 @@
 - 查询当前活跃连接追踪：`yachiyo connections [--ipc-path <path>] [--json]`（严格遵守零载荷策略，脱敏敏感凭证）
 - 查询全局传输遥测统计：`yachiyo stats [--ipc-path <path>] [--json]`
 - 探活探测：`yachiyo ping [--ipc-path <path>] [--json]`
+- 运行时动态切换 `selector` 策略组目标：`yachiyo select <group> <target> [--ipc-path <path>] [--json]`
+- Mihomo (Clash Meta) 配置子集离线翻译（附显式差异与不支持项报告）：`yachiyo import-mihomo <input.yaml> [-o <output.yaml>] [--json]`
 
 参考示例：[config.example.yaml](examples/config.example.yaml)。
