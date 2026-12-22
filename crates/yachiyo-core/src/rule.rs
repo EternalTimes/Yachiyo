@@ -3,19 +3,21 @@
 //! Sequential rule evaluation, domain matching, and IPv4/IPv6 CIDR matching.
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 
-use tokio::net::lookup_host;
 use tracing::debug;
 
 use crate::address::{TargetAddr, TargetHost};
+use crate::context::Network;
+use crate::resolver::{ResolvePurpose, Resolver};
 
 /// Routing action selected by a rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Policy {
     Direct,
     Reject,
+    RejectDrop,
     Outbound(String),
 }
 
@@ -24,6 +26,7 @@ impl fmt::Display for Policy {
         match self {
             Self::Direct => write!(f, "DIRECT"),
             Self::Reject => write!(f, "REJECT"),
+            Self::RejectDrop => write!(f, "REJECT-DROP"),
             Self::Outbound(name) => write!(f, "{name}"),
         }
     }
@@ -37,6 +40,7 @@ impl FromStr for Policy {
         match trimmed {
             "DIRECT" => Ok(Self::Direct),
             "REJECT" => Ok(Self::Reject),
+            "REJECT-DROP" => Ok(Self::RejectDrop),
             other
                 if !other.is_empty()
                     && other
@@ -46,6 +50,80 @@ impl FromStr for Policy {
                 Ok(Self::Outbound(other.to_string()))
             }
             other => Err(RuleError::UnknownPolicy(other.to_string())),
+        }
+    }
+}
+
+/// Inclusive port or port range (`1..=65535`) used by `DST-PORT` and `SRC-PORT` rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortRange {
+    pub start: u16,
+    pub end: u16,
+}
+
+impl PortRange {
+    /// Parses either a single port (`"443"`) or an inclusive range (`"8000-8080"`).
+    pub fn parse(s: &str) -> Result<Self, RuleError> {
+        let s = s.trim();
+        if let Some((a, b)) = s.split_once('-') {
+            let start: u16 = a
+                .trim()
+                .parse()
+                .map_err(|_| RuleError::InvalidPort(s.to_string()))?;
+            let end: u16 = b
+                .trim()
+                .parse()
+                .map_err(|_| RuleError::InvalidPort(s.to_string()))?;
+            if start == 0 || end == 0 || start > end {
+                return Err(RuleError::InvalidPort(s.to_string()));
+            }
+            Ok(Self { start, end })
+        } else {
+            let port: u16 = s
+                .parse()
+                .map_err(|_| RuleError::InvalidPort(s.to_string()))?;
+            if port == 0 {
+                return Err(RuleError::InvalidPort(s.to_string()));
+            }
+            Ok(Self {
+                start: port,
+                end: port,
+            })
+        }
+    }
+
+    /// Returns `true` if `port` lies within `[start, end]`.
+    #[inline]
+    pub fn contains(&self, port: u16) -> bool {
+        port >= self.start && port <= self.end
+    }
+}
+
+impl fmt::Display for PortRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.start == self.end {
+            write!(f, "{}", self.start)
+        } else {
+            write!(f, "{}-{}", self.start, self.end)
+        }
+    }
+}
+
+/// Metadata passed into [`RuleSet::evaluate_context`].
+#[derive(Debug, Clone, Copy)]
+pub struct RuleEvalContext<'a> {
+    pub target: &'a TargetAddr,
+    pub network: Network,
+    pub src_addr: Option<SocketAddr>,
+}
+
+impl<'a> RuleEvalContext<'a> {
+    /// Creates a rule evaluation context for TCP or UDP traffic.
+    pub fn new(target: &'a TargetAddr, network: Network, src_addr: Option<SocketAddr>) -> Self {
+        Self {
+            target,
+            network,
+            src_addr,
         }
     }
 }
@@ -158,12 +236,20 @@ pub enum RuleError {
     InvalidSyntax(String),
     #[error("unknown rule type: {0}")]
     UnknownRuleType(String),
-    #[error("unknown policy '{0}' (expected DIRECT, REJECT, or a valid outbound name)")]
+    #[error(
+        "unknown policy '{0}' (expected DIRECT, REJECT, REJECT-DROP, or a valid outbound name)"
+    )]
     UnknownPolicy(String),
     #[error("invalid domain pattern: {0}")]
     InvalidDomain(String),
+    #[error("invalid domain keyword: {0}")]
+    InvalidKeyword(String),
     #[error("invalid CIDR: {0}")]
     InvalidCidr(String),
+    #[error("invalid network '{0}' (expected tcp or udp)")]
+    InvalidNetwork(String),
+    #[error("invalid port or port range: {0}")]
+    InvalidPort(String),
     #[error("rules list cannot be empty")]
     EmptyRuleSet,
     #[error("MATCH rule may only appear as the final rule (found at index {0})")]
@@ -179,12 +265,22 @@ pub enum Rule {
     Domain { pattern: String, policy: Policy },
     /// Domain suffix match on DNS label boundary.
     DomainSuffix { suffix: String, policy: Policy },
-    /// IPv4 or IPv6 CIDR match.
+    /// Case-insensitive substring match against the target domain name.
+    DomainKeyword { keyword: String, policy: Policy },
+    /// IPv4 or IPv6 destination CIDR match.
     IpCidr {
         cidr: IpCidr,
         no_resolve: bool,
         policy: Policy,
     },
+    /// Inbound client source IPv4/IPv6 CIDR match (never triggers DNS).
+    SrcIpCidr { cidr: IpCidr, policy: Policy },
+    /// Transport network match (`tcp` or `udp`).
+    Network { network: Network, policy: Policy },
+    /// Destination port or inclusive port range match (`1..=65535`).
+    DstPort { range: PortRange, policy: Policy },
+    /// Source port or inclusive port range match (`1..=65535`).
+    SrcPort { range: PortRange, policy: Policy },
     /// Explicit catch-all default rule (must be last).
     Match { policy: Policy },
 }
@@ -193,8 +289,12 @@ impl Rule {
     /// Parses a rule expression such as:
     /// - `DOMAIN,example.com,REJECT`
     /// - `DOMAIN-SUFFIX,example.com,DIRECT`
-    /// - `IP-CIDR,192.0.2.0/24,REJECT`
-    /// - `IP-CIDR,192.0.2.0/24,REJECT,no-resolve`
+    /// - `DOMAIN-KEYWORD,google,PROXY`
+    /// - `IP-CIDR,192.0.2.0/24,REJECT[,no-resolve]`
+    /// - `SRC-IP-CIDR,127.0.0.1/32,DIRECT`
+    /// - `NETWORK,udp,REJECT-DROP`
+    /// - `DST-PORT,443,PROXY` or `DST-PORT,8000-8080,DIRECT`
+    /// - `SRC-PORT,10000-65535,DIRECT`
     /// - `MATCH,DIRECT`
     pub fn parse(line: &str) -> Result<Self, RuleError> {
         let trimmed = line.trim();
@@ -226,6 +326,25 @@ impl Rule {
                 let policy = Policy::from_str(parts[2])?;
                 Ok(Self::DomainSuffix { suffix, policy })
             }
+            "DOMAIN-KEYWORD" => {
+                if parts.len() != 3 {
+                    return Err(RuleError::InvalidSyntax(format!(
+                        "DOMAIN-KEYWORD rule requires 3 fields (DOMAIN-KEYWORD,<keyword>,<policy>): {trimmed}"
+                    )));
+                }
+                let kw = parts[1].trim();
+                if kw.is_empty()
+                    || kw.len() > 253
+                    || kw.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err(RuleError::InvalidKeyword(parts[1].to_string()));
+                }
+                let policy = Policy::from_str(parts[2])?;
+                Ok(Self::DomainKeyword {
+                    keyword: kw.to_ascii_lowercase(),
+                    policy,
+                })
+            }
             "IP-CIDR" => {
                 if parts.len() != 3 && parts.len() != 4 {
                     return Err(RuleError::InvalidSyntax(format!(
@@ -249,6 +368,50 @@ impl Rule {
                     policy,
                 })
             }
+            "SRC-IP-CIDR" => {
+                if parts.len() != 3 {
+                    return Err(RuleError::InvalidSyntax(format!(
+                        "SRC-IP-CIDR rule requires 3 fields (SRC-IP-CIDR,<cidr>,<policy>): {trimmed}"
+                    )));
+                }
+                let cidr = IpCidr::parse(parts[1])?;
+                let policy = Policy::from_str(parts[2])?;
+                Ok(Self::SrcIpCidr { cidr, policy })
+            }
+            "NETWORK" => {
+                if parts.len() != 3 {
+                    return Err(RuleError::InvalidSyntax(format!(
+                        "NETWORK rule requires 3 fields (NETWORK,<tcp|udp>,<policy>): {trimmed}"
+                    )));
+                }
+                let network = match parts[1].to_ascii_lowercase().as_str() {
+                    "tcp" => Network::Tcp,
+                    "udp" => Network::Udp,
+                    other => return Err(RuleError::InvalidNetwork(other.to_string())),
+                };
+                let policy = Policy::from_str(parts[2])?;
+                Ok(Self::Network { network, policy })
+            }
+            "DST-PORT" => {
+                if parts.len() != 3 {
+                    return Err(RuleError::InvalidSyntax(format!(
+                        "DST-PORT rule requires 3 fields (DST-PORT,<port|start-end>,<policy>): {trimmed}"
+                    )));
+                }
+                let range = PortRange::parse(parts[1])?;
+                let policy = Policy::from_str(parts[2])?;
+                Ok(Self::DstPort { range, policy })
+            }
+            "SRC-PORT" => {
+                if parts.len() != 3 {
+                    return Err(RuleError::InvalidSyntax(format!(
+                        "SRC-PORT rule requires 3 fields (SRC-PORT,<port|start-end>,<policy>): {trimmed}"
+                    )));
+                }
+                let range = PortRange::parse(parts[1])?;
+                let policy = Policy::from_str(parts[2])?;
+                Ok(Self::SrcPort { range, policy })
+            }
             "MATCH" => {
                 if parts.len() != 2 {
                     return Err(RuleError::InvalidSyntax(format!(
@@ -267,7 +430,12 @@ impl Rule {
         match self {
             Self::Domain { policy, .. }
             | Self::DomainSuffix { policy, .. }
+            | Self::DomainKeyword { policy, .. }
             | Self::IpCidr { policy, .. }
+            | Self::SrcIpCidr { policy, .. }
+            | Self::Network { policy, .. }
+            | Self::DstPort { policy, .. }
+            | Self::SrcPort { policy, .. }
             | Self::Match { policy } => policy,
         }
     }
@@ -278,6 +446,9 @@ impl fmt::Display for Rule {
         match self {
             Self::Domain { pattern, policy } => write!(f, "DOMAIN,{pattern},{policy}"),
             Self::DomainSuffix { suffix, policy } => write!(f, "DOMAIN-SUFFIX,{suffix},{policy}"),
+            Self::DomainKeyword { keyword, policy } => {
+                write!(f, "DOMAIN-KEYWORD,{keyword},{policy}")
+            }
             Self::IpCidr {
                 cidr,
                 no_resolve,
@@ -289,6 +460,16 @@ impl fmt::Display for Rule {
                     write!(f, "IP-CIDR,{cidr},{policy}")
                 }
             }
+            Self::SrcIpCidr { cidr, policy } => write!(f, "SRC-IP-CIDR,{cidr},{policy}"),
+            Self::Network { network, policy } => {
+                let net = match network {
+                    Network::Tcp => "tcp",
+                    Network::Udp => "udp",
+                };
+                write!(f, "NETWORK,{net},{policy}")
+            }
+            Self::DstPort { range, policy } => write!(f, "DST-PORT,{range},{policy}"),
+            Self::SrcPort { range, policy } => write!(f, "SRC-PORT,{range},{policy}"),
             Self::Match { policy } => write!(f, "MATCH,{policy}"),
         }
     }
@@ -340,13 +521,38 @@ impl RuleSet {
         &self.rules
     }
 
-    /// Evaluates rules in declaration order and returns the first match.
+    /// Evaluates rules in declaration order and returns the first match using the default system resolver.
+    pub async fn evaluate(&self, target: &TargetAddr) -> RuleMatch {
+        let default_resolver = Resolver::default();
+        self.evaluate_with_resolver(target, &default_resolver).await
+    }
+
+    /// Evaluates rules in declaration order and returns the first match using `resolver`.
     ///
-    /// System DNS resolution is only invoked if an `IP-CIDR` rule without `no-resolve`
+    /// Defaults to `Network::Tcp` with no source address metadata. Prefer [`Self::evaluate_context`]
+    /// when evaluating live inbound connections so `NETWORK`, `SRC-IP-CIDR`, and `SRC-PORT` match.
+    pub async fn evaluate_with_resolver(
+        &self,
+        target: &TargetAddr,
+        resolver: &Resolver,
+    ) -> RuleMatch {
+        let ctx = RuleEvalContext::new(target, Network::Tcp, None);
+        self.evaluate_context(&ctx, resolver).await
+    }
+
+    /// Evaluates rules in declaration order against full connection metadata (`target`, `network`,
+    /// `src_addr`) and returns the first match using `resolver`.
+    ///
+    /// DNS resolution is only invoked if an `IP-CIDR` rule without `no-resolve`
     /// is reached while evaluating a domain target. Resolved IPs are cached for the
     /// remainder of this evaluation call; failures to resolve simply skip IP matching
     /// and fall through to subsequent rules (ultimately `MATCH`).
-    pub async fn evaluate(&self, target: &TargetAddr) -> RuleMatch {
+    pub async fn evaluate_context(
+        &self,
+        ctx: &RuleEvalContext<'_>,
+        resolver: &Resolver,
+    ) -> RuleMatch {
+        let target = ctx.target;
         let mut resolved_ips: Option<Vec<IpAddr>> = None;
         let mut dns_resolved = false;
 
@@ -376,13 +582,25 @@ impl RuleSet {
                         }
                     }
                 }
+                Rule::DomainKeyword { keyword, policy } => {
+                    if let TargetHost::Domain(dom) = &target.host {
+                        let norm = normalize_domain_for_match(dom);
+                        if norm.contains(keyword.as_str()) {
+                            return RuleMatch {
+                                policy: policy.clone(),
+                                matched_rule: rule.to_string(),
+                                dns_resolved,
+                            };
+                        }
+                    }
+                }
                 Rule::IpCidr {
                     cidr,
                     no_resolve,
                     policy,
                 } => match &target.host {
                     TargetHost::Ip(ip) => {
-                        if cidr.contains(*ip) {
+                        if cidr_matches_ip(cidr, *ip) {
                             return RuleMatch {
                                 policy: policy.clone(),
                                 matched_rule: rule.to_string(),
@@ -398,14 +616,16 @@ impl RuleSet {
                             Some(ips) => ips,
                             None => {
                                 dns_resolved = true;
-                                let looked_up = match lookup_host((dom.as_str(), target.port)).await
+                                let looked_up = match resolver
+                                    .resolve_ips(dom, ResolvePurpose::RuleEvaluation)
+                                    .await
                                 {
-                                    Ok(addrs) => addrs.map(|sa| sa.ip()).collect(),
+                                    Ok(ips) => ips,
                                     Err(err) => {
                                         debug!(
                                             target = %target,
                                             error = %err,
-                                            "system DNS lookup during IP-CIDR rule evaluation failed; skipping IP-CIDR match"
+                                            "DNS lookup during IP-CIDR rule evaluation failed; skipping IP-CIDR match"
                                         );
                                         Vec::new()
                                     }
@@ -414,7 +634,7 @@ impl RuleSet {
                                 resolved_ips.as_ref().expect("just initialized")
                             }
                         };
-                        if ips.iter().any(|ip| cidr.contains(*ip)) {
+                        if ips.iter().any(|ip| cidr_matches_ip(cidr, *ip)) {
                             return RuleMatch {
                                 policy: policy.clone(),
                                 matched_rule: rule.to_string(),
@@ -423,6 +643,46 @@ impl RuleSet {
                         }
                     }
                 },
+                Rule::SrcIpCidr { cidr, policy } => {
+                    if let Some(src) = ctx.src_addr {
+                        if cidr_matches_ip(cidr, src.ip()) {
+                            return RuleMatch {
+                                policy: policy.clone(),
+                                matched_rule: rule.to_string(),
+                                dns_resolved,
+                            };
+                        }
+                    }
+                }
+                Rule::Network { network, policy } => {
+                    if ctx.network == *network {
+                        return RuleMatch {
+                            policy: policy.clone(),
+                            matched_rule: rule.to_string(),
+                            dns_resolved,
+                        };
+                    }
+                }
+                Rule::DstPort { range, policy } => {
+                    if range.contains(target.port) {
+                        return RuleMatch {
+                            policy: policy.clone(),
+                            matched_rule: rule.to_string(),
+                            dns_resolved,
+                        };
+                    }
+                }
+                Rule::SrcPort { range, policy } => {
+                    if let Some(src) = ctx.src_addr {
+                        if range.contains(src.port()) {
+                            return RuleMatch {
+                                policy: policy.clone(),
+                                matched_rule: rule.to_string(),
+                                dns_resolved,
+                            };
+                        }
+                    }
+                }
                 Rule::Match { policy } => {
                     return RuleMatch {
                         policy: policy.clone(),
@@ -457,6 +717,19 @@ fn normalize_domain(raw: &str) -> Result<String, RuleError> {
 
 fn normalize_domain_for_match(raw: &str) -> String {
     raw.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn cidr_matches_ip(cidr: &IpCidr, ip: IpAddr) -> bool {
+    if cidr.contains(ip) {
+        return true;
+    }
+    // Match IPv4-mapped IPv6 addresses (::ffff:127.0.0.1) against IPv4 CIDRs cleanly.
+    if let (IpCidr::V4 { .. }, IpAddr::V6(v6)) = (cidr, ip) {
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            return cidr.contains(IpAddr::V4(v4));
+        }
+    }
+    false
 }
 
 fn domain_matches_suffix(domain: &str, suffix: &str) -> bool {
@@ -588,5 +861,73 @@ mod tests {
             assert_eq!(m.policy, Policy::Reject);
             assert!(m.dns_resolved);
         });
+    }
+
+    #[test]
+    fn test_v02_extended_rules_keyword_network_ports_src_cidr_and_reject_drop() {
+        let rules = RuleSet::new(vec![
+            Rule::parse("DOMAIN-KEYWORD,tracker,REJECT-DROP").unwrap(),
+            Rule::parse("NETWORK,udp,REJECT-DROP").unwrap(),
+            Rule::parse("DST-PORT,8000-8080,PROXY").unwrap(),
+            Rule::parse("SRC-PORT,50000-50010,REJECT").unwrap(),
+            Rule::parse("SRC-IP-CIDR,192.0.2.0/24,DIRECT").unwrap(),
+            Rule::parse("MATCH,REJECT").unwrap(),
+        ])
+        .unwrap();
+
+        let resolver = Resolver::default();
+        run_async(async move {
+            let t_kw = TargetAddr::new(TargetHost::Domain("ads.MyTracker.example".into()), 443);
+            let m1 = rules
+                .evaluate_context(&RuleEvalContext::new(&t_kw, Network::Tcp, None), &resolver)
+                .await;
+            assert_eq!(m1.policy, Policy::RejectDrop);
+            assert_eq!(m1.matched_rule, "DOMAIN-KEYWORD,tracker,REJECT-DROP");
+
+            let t_udp: TargetAddr = "198.51.100.1:53".parse().unwrap();
+            let m2 = rules
+                .evaluate_context(&RuleEvalContext::new(&t_udp, Network::Udp, None), &resolver)
+                .await;
+            assert_eq!(m2.policy, Policy::RejectDrop);
+
+            let t_port: TargetAddr = "198.51.100.1:8050".parse().unwrap();
+            let m3 = rules
+                .evaluate_context(
+                    &RuleEvalContext::new(&t_port, Network::Tcp, None),
+                    &resolver,
+                )
+                .await;
+            assert_eq!(m3.policy, Policy::Outbound("PROXY".into()));
+
+            let t_other: TargetAddr = "198.51.100.1:443".parse().unwrap();
+            let m4 = rules
+                .evaluate_context(
+                    &RuleEvalContext::new(
+                        &t_other,
+                        Network::Tcp,
+                        Some("192.0.2.10:50005".parse().unwrap()),
+                    ),
+                    &resolver,
+                )
+                .await;
+            assert_eq!(m4.policy, Policy::Reject);
+
+            let m5 = rules
+                .evaluate_context(
+                    &RuleEvalContext::new(
+                        &t_other,
+                        Network::Tcp,
+                        Some("192.0.2.10:40000".parse().unwrap()),
+                    ),
+                    &resolver,
+                )
+                .await;
+            assert_eq!(m5.policy, Policy::Direct);
+        });
+
+        assert!(Rule::parse("DST-PORT,0,DIRECT").is_err());
+        assert!(Rule::parse("DST-PORT,8080-8000,DIRECT").is_err());
+        assert!(Rule::parse("NETWORK,icmp,DIRECT").is_err());
+        assert!(Rule::parse("DOMAIN-KEYWORD,   ,DIRECT").is_err());
     }
 }

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -13,6 +13,11 @@ use crate::address::TargetAddr;
 use crate::group::{
     FallbackGroup, OutboundRegistry, OutboundTarget, SelectorGroup, UrlTestGroup,
     parse_http_probe_url,
+};
+use crate::http_outbound::{HttpAuth, HttpOutboundConfig};
+use crate::resolver::{
+    DEFAULT_DNS_CACHE_SIZE, DEFAULT_DNS_MAX_TTL, DEFAULT_DNS_NEGATIVE_TTL, DEFAULT_DNS_TIMEOUT,
+    DnsConfig, DnsConfigError,
 };
 use crate::rule::{Policy, Rule, RuleError, RuleSet};
 use crate::socks5_outbound::{Socks5Auth, Socks5OutboundConfig};
@@ -69,6 +74,9 @@ pub enum ConfigError {
     #[error("invalid limits.max_connections: must be greater than 0")]
     ZeroMaxConnections,
 
+    #[error("invalid limits.max_udp_sessions: must be greater than 0")]
+    ZeroMaxUdpSessions,
+
     #[error("rules count {count} exceeds maximum of {MAX_RULES}")]
     TooManyRules { count: usize },
 
@@ -90,6 +98,9 @@ pub enum ConfigError {
 
     #[error("rule at index {index} references undefined outbound '{name}'")]
     UnknownOutboundReference { index: usize, name: String },
+
+    #[error("invalid dns configuration: {0}")]
+    InvalidDns(#[from] DnsConfigError),
 }
 
 #[derive(Debug, Deserialize)]
@@ -105,14 +116,78 @@ struct RawConfig {
     #[serde(default)]
     logging: RawLoggingConfig,
     #[serde(default)]
+    dns: Option<RawDnsConfig>,
+    #[serde(default)]
     outbounds: BTreeMap<String, RawOutboundConfig>,
     rules: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDnsConfig {
+    #[serde(default = "default_dns_enable")]
+    enable: bool,
+    #[serde(default = "default_dns_mode")]
+    mode: String,
+    #[serde(default)]
+    nameservers: Vec<String>,
+    #[serde(default)]
+    fallback: Vec<String>,
+    #[serde(default)]
+    bootstrap: Vec<String>,
+    #[serde(default = "default_dns_timeout_secs")]
+    timeout_secs: u64,
+    #[serde(default = "default_dns_cache_size")]
+    cache_size: usize,
+    #[serde(default)]
+    min_ttl_secs: u64,
+    #[serde(default = "default_dns_max_ttl_secs")]
+    max_ttl_secs: u64,
+    #[serde(default = "default_dns_negative_ttl_secs")]
+    negative_ttl_secs: u64,
+    #[serde(default = "default_dns_prefer_ipv4")]
+    prefer_ipv4: bool,
+    #[serde(default)]
+    ca_cert: Option<String>,
+    #[serde(default)]
+    skip_cert_verify: bool,
+    #[serde(default)]
+    allow_tls12: bool,
+}
+
+fn default_dns_enable() -> bool {
+    true
+}
+fn default_dns_mode() -> String {
+    "real-ip".to_string()
+}
+fn default_dns_timeout_secs() -> u64 {
+    DEFAULT_DNS_TIMEOUT.as_secs()
+}
+fn default_dns_cache_size() -> usize {
+    DEFAULT_DNS_CACHE_SIZE
+}
+fn default_dns_max_ttl_secs() -> u64 {
+    DEFAULT_DNS_MAX_TTL.as_secs()
+}
+fn default_dns_negative_ttl_secs() -> u64 {
+    DEFAULT_DNS_NEGATIVE_TTL.as_secs()
+}
+fn default_dns_prefer_ipv4() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 enum RawOutboundConfig {
     Socks5 {
+        server: String,
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+    },
+    Http {
         server: String,
         #[serde(default)]
         username: Option<String>,
@@ -130,6 +205,8 @@ enum RawOutboundConfig {
         ca_cert: Option<String>,
         #[serde(default)]
         skip_cert_verify: bool,
+        #[serde(default)]
+        allow_tls12: bool,
     },
     Selector {
         outbounds: Vec<String>,
@@ -193,6 +270,8 @@ struct RawTimeoutsConfig {
     connect_secs: u64,
     #[serde(default = "default_idle_secs")]
     idle_secs: u64,
+    #[serde(default = "default_udp_idle_secs")]
+    udp_idle_secs: u64,
     #[serde(default = "default_drain_secs")]
     drain_secs: u64,
 }
@@ -203,6 +282,7 @@ impl Default for RawTimeoutsConfig {
             handshake_secs: default_handshake_secs(),
             connect_secs: default_connect_secs(),
             idle_secs: default_idle_secs(),
+            udp_idle_secs: default_udp_idle_secs(),
             drain_secs: default_drain_secs(),
         }
     }
@@ -213,12 +293,15 @@ impl Default for RawTimeoutsConfig {
 struct RawLimitsConfig {
     #[serde(default = "default_max_connections")]
     max_connections: usize,
+    #[serde(default = "default_max_udp_sessions")]
+    max_udp_sessions: usize,
 }
 
 impl Default for RawLimitsConfig {
     fn default() -> Self {
         Self {
             max_connections: default_max_connections(),
+            max_udp_sessions: default_max_udp_sessions(),
         }
     }
 }
@@ -247,11 +330,17 @@ fn default_connect_secs() -> u64 {
 fn default_idle_secs() -> u64 {
     300
 }
+fn default_udp_idle_secs() -> u64 {
+    crate::udp::DEFAULT_UDP_IDLE_TIMEOUT.as_secs()
+}
 fn default_drain_secs() -> u64 {
     5
 }
 fn default_max_connections() -> usize {
     1024
+}
+fn default_max_udp_sessions() -> usize {
+    crate::udp::DEFAULT_MAX_UDP_SESSIONS
 }
 fn default_log_level() -> String {
     "info".to_string()
@@ -272,6 +361,7 @@ pub struct TimeoutsConfig {
     pub handshake: Duration,
     pub connect: Duration,
     pub idle: Duration,
+    pub udp_idle: Duration,
     pub drain: Duration,
 }
 
@@ -279,6 +369,7 @@ pub struct TimeoutsConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LimitsConfig {
     pub max_connections: usize,
+    pub max_udp_sessions: usize,
 }
 
 /// Validated logging configuration.
@@ -295,6 +386,7 @@ pub struct Config {
     pub timeouts: TimeoutsConfig,
     pub limits: LimitsConfig,
     pub logging: LoggingConfig,
+    pub dns: DnsConfig,
     pub outbounds: OutboundRegistry,
     pub rules: RuleSet,
 }
@@ -381,6 +473,11 @@ impl Config {
         if raw.timeouts.idle_secs == 0 {
             return Err(ConfigError::ZeroTimeout { field: "idle_secs" });
         }
+        if raw.timeouts.udp_idle_secs == 0 {
+            return Err(ConfigError::ZeroTimeout {
+                field: "udp_idle_secs",
+            });
+        }
         if raw.timeouts.drain_secs == 0 {
             return Err(ConfigError::ZeroTimeout {
                 field: "drain_secs",
@@ -389,6 +486,9 @@ impl Config {
 
         if raw.limits.max_connections == 0 {
             return Err(ConfigError::ZeroMaxConnections);
+        }
+        if raw.limits.max_udp_sessions == 0 {
+            return Err(ConfigError::ZeroMaxUdpSessions);
         }
 
         if raw.rules.len() > MAX_RULES {
@@ -400,7 +500,10 @@ impl Config {
         // 1. Pre-validate outbound names
         let all_outbound_names: HashSet<String> = raw.outbounds.keys().cloned().collect();
         for name in &all_outbound_names {
-            if name.eq_ignore_ascii_case("DIRECT") || name.eq_ignore_ascii_case("REJECT") {
+            if name.eq_ignore_ascii_case("DIRECT")
+                || name.eq_ignore_ascii_case("REJECT")
+                || name.eq_ignore_ascii_case("REJECT-DROP")
+            {
                 return Err(ConfigError::ReservedOutboundName { name: name.clone() });
             }
             if name.is_empty()
@@ -420,7 +523,9 @@ impl Config {
         let mut group_graph: HashMap<String, Vec<String>> = HashMap::new();
         for (name, raw_out) in &raw.outbounds {
             let candidates = match raw_out {
-                RawOutboundConfig::Socks5 { .. } | RawOutboundConfig::Trojan { .. } => {
+                RawOutboundConfig::Socks5 { .. }
+                | RawOutboundConfig::Http { .. }
+                | RawOutboundConfig::Trojan { .. } => {
                     continue;
                 }
                 RawOutboundConfig::Selector { outbounds, .. }
@@ -443,7 +548,10 @@ impl Config {
                         reason: "group cannot reference itself".to_string(),
                     });
                 }
-                if target.eq_ignore_ascii_case("DIRECT") || target.eq_ignore_ascii_case("REJECT") {
+                if target.eq_ignore_ascii_case("DIRECT")
+                    || target.eq_ignore_ascii_case("REJECT")
+                    || target.eq_ignore_ascii_case("REJECT-DROP")
+                {
                     continue;
                 }
                 if !all_outbound_names.contains(target) {
@@ -561,6 +669,64 @@ impl Config {
                         }),
                     );
                 }
+                RawOutboundConfig::Http {
+                    server,
+                    username,
+                    password,
+                } => {
+                    let server_addr: TargetAddr =
+                        server.parse().map_err(|e| ConfigError::InvalidOutbound {
+                            name: name.clone(),
+                            reason: format!("invalid server address '{server}': {e}"),
+                        })?;
+                    if server_addr.port == 0 {
+                        return Err(ConfigError::InvalidOutbound {
+                            name,
+                            reason: "server port cannot be 0".to_string(),
+                        });
+                    }
+                    let auth = match (username, password) {
+                        (None, None) => HttpAuth::None,
+                        (Some(u), Some(p)) => {
+                            if u.is_empty() || p.is_empty() {
+                                return Err(ConfigError::InvalidOutbound {
+                                    name,
+                                    reason: "HTTP proxy username and password cannot be empty"
+                                        .to_string(),
+                                });
+                            }
+                            if u.contains(':')
+                                || u.contains('\r')
+                                || u.contains('\n')
+                                || p.contains('\r')
+                                || p.contains('\n')
+                            {
+                                return Err(ConfigError::InvalidOutbound {
+                                    name,
+                                    reason: "HTTP proxy credentials cannot contain CR/LF (and username cannot contain ':')".to_string(),
+                                });
+                            }
+                            HttpAuth::Basic {
+                                username: u,
+                                password: p,
+                            }
+                        }
+                        _ => {
+                            return Err(ConfigError::InvalidOutbound {
+                                name,
+                                reason: "username and password must both be specified together"
+                                    .to_string(),
+                            });
+                        }
+                    };
+                    outbounds.insert(
+                        name,
+                        OutboundTarget::Http(HttpOutboundConfig {
+                            server: server_addr,
+                            auth,
+                        }),
+                    );
+                }
                 RawOutboundConfig::Trojan {
                     server,
                     password,
@@ -568,6 +734,7 @@ impl Config {
                     alpn,
                     ca_cert,
                     skip_cert_verify,
+                    allow_tls12,
                 } => {
                     let server_addr: TargetAddr =
                         server.parse().map_err(|e| ConfigError::InvalidOutbound {
@@ -623,9 +790,10 @@ impl Config {
                         alpn
                     };
                     let sha224_hex = crate::trojan::sha224_hex_bytes(password.as_bytes());
-                    let tls_config = crate::trojan::build_tls_client_config_with_ca(
+                    let tls_config = crate::tls::build_tls_client_config_with_options(
                         &alpn,
                         skip_cert_verify,
+                        allow_tls12,
                         &custom_ca_certs,
                     )
                     .map_err(|e| ConfigError::InvalidOutbound {
@@ -643,6 +811,7 @@ impl Config {
                             alpn,
                             ca_cert: ca_cert_path,
                             skip_cert_verify,
+                            allow_tls12,
                             tls_config,
                         }),
                     );
@@ -747,6 +916,26 @@ impl Config {
         }
         let rules = RuleSet::new(parsed_rules)?;
 
+        let dns = match raw.dns {
+            Some(raw_dns) => DnsConfig::build_with_tls_options(
+                raw_dns.enable,
+                &raw_dns.mode,
+                &raw_dns.nameservers,
+                &raw_dns.fallback,
+                &raw_dns.bootstrap,
+                raw_dns.timeout_secs,
+                raw_dns.cache_size,
+                raw_dns.min_ttl_secs,
+                raw_dns.max_ttl_secs,
+                raw_dns.negative_ttl_secs,
+                raw_dns.prefer_ipv4,
+                raw_dns.ca_cert.map(PathBuf::from),
+                raw_dns.skip_cert_verify,
+                raw_dns.allow_tls12,
+            )?,
+            None => DnsConfig::default(),
+        };
+
         Ok(Self {
             schema_version: raw.schema_version,
             listeners: ListenersConfig {
@@ -759,14 +948,17 @@ impl Config {
                 handshake: Duration::from_secs(raw.timeouts.handshake_secs),
                 connect: Duration::from_secs(raw.timeouts.connect_secs),
                 idle: Duration::from_secs(raw.timeouts.idle_secs),
+                udp_idle: Duration::from_secs(raw.timeouts.udp_idle_secs),
                 drain: Duration::from_secs(raw.timeouts.drain_secs),
             },
             limits: LimitsConfig {
                 max_connections: raw.limits.max_connections,
+                max_udp_sessions: raw.limits.max_udp_sessions,
             },
             logging: LoggingConfig {
                 level: raw.logging.level,
             },
+            dns,
             outbounds,
             rules,
         })
@@ -1312,5 +1504,47 @@ rules:
             }
             other => panic!("expected missing ca_cert error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_udp_timeouts_and_limits_validation() {
+        let valid_yaml = r#"
+schema_version: 1
+timeouts:
+  udp_idle_secs: 90
+limits:
+  max_udp_sessions: 2048
+rules:
+  - MATCH,DIRECT
+"#;
+        let cfg = Config::from_yaml_str(valid_yaml).unwrap();
+        assert_eq!(cfg.timeouts.udp_idle, Duration::from_secs(90));
+        assert_eq!(cfg.limits.max_udp_sessions, 2048);
+
+        let zero_udp_idle = r#"
+schema_version: 1
+timeouts:
+  udp_idle_secs: 0
+rules:
+  - MATCH,DIRECT
+"#;
+        assert!(matches!(
+            Config::from_yaml_str(zero_udp_idle),
+            Err(ConfigError::ZeroTimeout {
+                field: "udp_idle_secs"
+            })
+        ));
+
+        let zero_udp_sessions = r#"
+schema_version: 1
+limits:
+  max_udp_sessions: 0
+rules:
+  - MATCH,DIRECT
+"#;
+        assert!(matches!(
+            Config::from_yaml_str(zero_udp_sessions),
+            Err(ConfigError::ZeroMaxUdpSessions)
+        ));
     }
 }

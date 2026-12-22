@@ -285,14 +285,13 @@ fn test_socks5_unsupported_commands_matrix() {
 
         // Unsupported commands to challenge:
         // 0x02: BIND
-        // 0x03: UDP ASSOCIATE
         // 0x00: Unknown / reserved
         // 0x04: Unknown
         // 0x7F: Unknown
         // 0xFF: Unknown
+        // (Note: 0x03 UDP ASSOCIATE is now supported in M3 and tested separately.)
         let unsupported_cmds = [
             ("BIND-0x02", 0x02),
-            ("UDP_ASSOC-0x03", 0x03),
             ("ZERO-0x00", 0x00),
             ("CMD-0x04", 0x04),
             ("CMD-0x7F", 0x7F),

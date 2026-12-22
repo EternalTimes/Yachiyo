@@ -19,6 +19,7 @@ use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 use crate::address::{TargetAddr, TargetHost};
 use crate::forward::OutboundStream;
 use crate::outbound::DirectDialer;
+use crate::resolver::{ResolvePurpose, Resolver};
 
 // ============================================================================
 // 1. Pure Rust SHA-224 (FIPS PUB 180-4 standard)
@@ -185,7 +186,50 @@ pub fn sha224_hex(data: &[u8]) -> String {
 // 2. Trojan Request Header Framing
 // ============================================================================
 
-/// Encodes the standard Trojan binary request packet header according to the Trojan protocol:
+/// Trojan request command: TCP `CONNECT` (`0x01`).
+pub const TROJAN_CMD_CONNECT: u8 = 0x01;
+/// Trojan request command: `UDP ASSOCIATE` (`0x03`).
+pub const TROJAN_CMD_UDP_ASSOCIATE: u8 = 0x03;
+
+/// Encodes a Trojan binary request packet header with an explicit command byte:
+///
+/// `[56-byte ASCII SHA-224 hex] \r\n [CMD] [ATYP] [DST.ADDR] [DST.PORT] \r\n [Initial Data]`
+pub fn encode_trojan_header_with_cmd(
+    sha224_hex: &[u8; 56],
+    cmd: u8,
+    target: &TargetAddr,
+    initial_payload: Option<&[u8]>,
+) -> Result<Vec<u8>, std::io::Error> {
+    let payload_len = initial_payload.map_or(0, |p| p.len());
+    let mut buf = Vec::with_capacity(128 + payload_len);
+
+    // 1. 56-byte hex hash + CRLF
+    buf.extend_from_slice(sha224_hex);
+    buf.extend_from_slice(b"\r\n");
+
+    // 2. CMD
+    buf.push(cmd);
+
+    // 3. ATYP + DST.ADDR + DST.PORT
+    crate::udp::encode_wire_target(&mut buf, target).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid Trojan target address: {e}"),
+        )
+    })?;
+
+    // 4. CRLF delimiter
+    buf.extend_from_slice(b"\r\n");
+
+    // 5. Optional initial payload
+    if let Some(payload) = initial_payload {
+        buf.extend_from_slice(payload);
+    }
+
+    Ok(buf)
+}
+
+/// Encodes the standard Trojan TCP `CONNECT` request packet header according to the Trojan protocol:
 ///
 /// `[56-byte ASCII SHA-224 hex] \r\n [0x01] [ATYP] [DST.ADDR] [DST.PORT] \r\n [Initial Data]`
 ///
@@ -198,54 +242,7 @@ pub fn encode_trojan_header(
     target: &TargetAddr,
     initial_payload: Option<&[u8]>,
 ) -> Result<Vec<u8>, std::io::Error> {
-    let payload_len = initial_payload.map_or(0, |p| p.len());
-    let mut buf = Vec::with_capacity(128 + payload_len);
-
-    // 1. 56-byte hex hash + CRLF
-    buf.extend_from_slice(sha224_hex);
-    buf.extend_from_slice(b"\r\n");
-
-    // 2. CMD = 0x01 (CONNECT)
-    buf.push(0x01);
-
-    // 3. ATYP + DST.ADDR
-    match &target.host {
-        TargetHost::Ip(std::net::IpAddr::V4(v4)) => {
-            buf.push(0x01);
-            buf.extend_from_slice(&v4.octets());
-        }
-        TargetHost::Ip(std::net::IpAddr::V6(v6)) => {
-            buf.push(0x04);
-            buf.extend_from_slice(&v6.octets());
-        }
-        TargetHost::Domain(domain) => {
-            if domain.len() > 255 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "Trojan domain length cannot exceed 255 bytes (got {})",
-                        domain.len()
-                    ),
-                ));
-            }
-            buf.push(0x03);
-            buf.push(domain.len() as u8);
-            buf.extend_from_slice(domain.as_bytes());
-        }
-    }
-
-    // 4. DST.PORT (2 bytes, big-endian)
-    buf.extend_from_slice(&target.port.to_be_bytes());
-
-    // 5. CRLF delimiter
-    buf.extend_from_slice(b"\r\n");
-
-    // 6. Optional initial payload
-    if let Some(payload) = initial_payload {
-        buf.extend_from_slice(payload);
-    }
-
-    Ok(buf)
+    encode_trojan_header_with_cmd(sha224_hex, TROJAN_CMD_CONNECT, target, initial_payload)
 }
 
 // ============================================================================
@@ -480,7 +477,7 @@ pub fn load_ca_certs_from_file(
     load_ca_certs_from_bytes(&raw)
 }
 
-/// Constructs a cached `rustls::ClientConfig` using `ring` crypto provider and WebPKI roots.
+/// Constructs a cached `rustls::ClientConfig` enforcing Yachiyo's TLS 1.3-only default baseline.
 pub fn build_tls_client_config(
     alpn: &[String],
     skip_cert_verify: bool,
@@ -488,45 +485,14 @@ pub fn build_tls_client_config(
     build_tls_client_config_with_ca(alpn, skip_cert_verify, &[])
 }
 
-/// Constructs a cached `rustls::ClientConfig` using `ring` crypto provider, WebPKI roots,
-/// and any additional custom X.509 CA certificates.
+/// Constructs a cached `rustls::ClientConfig` enforcing Yachiyo's TLS 1.3-only default baseline
+/// with WebPKI roots and optional custom X.509 CA certificates.
 pub fn build_tls_client_config_with_ca(
     alpn: &[String],
     skip_cert_verify: bool,
     custom_ca_certs: &[CertificateDer<'static>],
 ) -> Result<Arc<rustls::ClientConfig>, std::io::Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
-
-    let mut root_store =
-        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    for cert in custom_ca_certs {
-        root_store.add(cert.clone()).map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("invalid CA certificate: {e}"),
-            )
-        })?;
-    }
-
-    let mut config = if skip_cert_verify {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(SkipServerVerification::new(provider)))
-            .with_no_client_auth()
-    } else {
-        builder
-            .with_root_certificates(root_store)
-            .with_no_client_auth()
-    };
-
-    if !alpn.is_empty() {
-        config.alpn_protocols = alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
-    }
-
-    Ok(Arc::new(config))
+    crate::tls::build_tls_client_config_with_options(alpn, skip_cert_verify, false, custom_ca_certs)
 }
 
 // ============================================================================
@@ -550,6 +516,8 @@ pub struct TrojanOutboundConfig {
     pub ca_cert: Option<PathBuf>,
     /// Whether to skip TLS certificate verification.
     pub skip_cert_verify: bool,
+    /// Whether to explicitly permit modern ECDHE+AEAD TLS 1.2 in addition to TLS 1.3 (default: false).
+    pub allow_tls12: bool,
     /// Cached TLS client configuration.
     pub tls_config: Arc<rustls::ClientConfig>,
 }
@@ -564,6 +532,7 @@ impl fmt::Debug for TrojanOutboundConfig {
             .field("alpn", &self.alpn)
             .field("ca_cert", &self.ca_cert)
             .field("skip_cert_verify", &self.skip_cert_verify)
+            .field("allow_tls12", &self.allow_tls12)
             .finish()
     }
 }
@@ -577,6 +546,7 @@ impl PartialEq for TrojanOutboundConfig {
             && self.alpn == other.alpn
             && self.ca_cert == other.ca_cert
             && self.skip_cert_verify == other.skip_cert_verify
+            && self.allow_tls12 == other.allow_tls12
     }
 }
 impl Eq for TrojanOutboundConfig {}
@@ -585,14 +555,14 @@ impl Eq for TrojanOutboundConfig {}
 pub struct TrojanDialer;
 
 impl TrojanDialer {
-    /// Dials the upstream Trojan server, completes the TLS handshake, transmits the
-    /// initial Trojan request header (+ optional initial data), and returns the open stream.
-    pub async fn dial(
+    async fn connect_tls_with_header(
         cfg: &TrojanOutboundConfig,
+        cmd: u8,
         target: &TargetAddr,
         connect_timeout: Duration,
         initial_data: Option<&[u8]>,
-    ) -> Result<OutboundStream, std::io::Error> {
+        resolver: Arc<Resolver>,
+    ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, std::io::Error> {
         let deadline = Instant::now() + connect_timeout;
 
         // 1. Resolve ServerName (custom SNI > domain fallback > IP fallback)
@@ -616,7 +586,7 @@ impl TrojanDialer {
             },
         };
 
-        // 2. TCP connect via DirectDialer with remaining budget
+        // 2. TCP connect via DirectDialer using isolated Bootstrap resolver
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(std::io::Error::new(
@@ -624,7 +594,10 @@ impl TrojanDialer {
                 format!("connect timeout exceeded before dialing {}", cfg.server),
             ));
         }
-        let tcp_stream = DirectDialer::new(remaining).dial(&cfg.server).await?;
+        let tcp_stream = DirectDialer::new(remaining)
+            .with_resolver(resolver, ResolvePurpose::Bootstrap)
+            .dial(&cfg.server)
+            .await?;
 
         // 3. TLS Handshake
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -657,8 +630,8 @@ impl TrojanDialer {
                     )
                 })?;
 
-        // 4. Encode Trojan header [56-hex SHA224]\r\n[0x01][ATYP][DST.ADDR][DST.PORT]\r\n[Initial Data]
-        let header = encode_trojan_header(&cfg.sha224_hex, target, initial_data)?;
+        // 4. Encode Trojan header [56-hex SHA224]\r\n[CMD][ATYP][DST.ADDR][DST.PORT]\r\n[Initial Data]
+        let header = encode_trojan_header_with_cmd(&cfg.sha224_hex, cmd, target, initial_data)?;
 
         // 5. Send Trojan header with remaining budget
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -678,8 +651,78 @@ impl TrojanDialer {
             })??;
 
         tls_stream.flush().await?;
+        Ok(tls_stream)
+    }
 
+    /// Dials the upstream Trojan server, completes the TLS handshake, transmits the
+    /// initial Trojan TCP `CONNECT` request header (+ optional initial data), and returns the open stream.
+    pub async fn dial(
+        cfg: &TrojanOutboundConfig,
+        target: &TargetAddr,
+        connect_timeout: Duration,
+        initial_data: Option<&[u8]>,
+    ) -> Result<OutboundStream, std::io::Error> {
+        Self::dial_with_resolver(
+            cfg,
+            target,
+            connect_timeout,
+            initial_data,
+            Resolver::system_default(),
+        )
+        .await
+    }
+
+    /// Same as [`Self::dial`], resolving `cfg.server` with [`ResolvePurpose::Bootstrap`].
+    pub async fn dial_with_resolver(
+        cfg: &TrojanOutboundConfig,
+        target: &TargetAddr,
+        connect_timeout: Duration,
+        initial_data: Option<&[u8]>,
+        resolver: Arc<Resolver>,
+    ) -> Result<OutboundStream, std::io::Error> {
+        let tls_stream = Self::connect_tls_with_header(
+            cfg,
+            TROJAN_CMD_CONNECT,
+            target,
+            connect_timeout,
+            initial_data,
+            resolver,
+        )
+        .await?;
         Ok(OutboundStream::Tls(Box::new(tls_stream)))
+    }
+
+    /// Dials the upstream Trojan server with `UDP ASSOCIATE` (`0x03`) and returns the framed TLS stream.
+    pub async fn dial_udp(
+        cfg: &TrojanOutboundConfig,
+        initial_target: &TargetAddr,
+        connect_timeout: Duration,
+    ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, std::io::Error> {
+        Self::dial_udp_with_resolver(
+            cfg,
+            initial_target,
+            connect_timeout,
+            Resolver::system_default(),
+        )
+        .await
+    }
+
+    /// Same as [`Self::dial_udp`], resolving `cfg.server` with [`ResolvePurpose::Bootstrap`].
+    pub async fn dial_udp_with_resolver(
+        cfg: &TrojanOutboundConfig,
+        initial_target: &TargetAddr,
+        connect_timeout: Duration,
+        resolver: Arc<Resolver>,
+    ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, std::io::Error> {
+        Self::connect_tls_with_header(
+            cfg,
+            TROJAN_CMD_UDP_ASSOCIATE,
+            initial_target,
+            connect_timeout,
+            None,
+            resolver,
+        )
+        .await
     }
 }
 
@@ -791,6 +834,7 @@ mod tests {
             alpn: vec!["h2".to_string()],
             ca_cert: None,
             skip_cert_verify: true,
+            allow_tls12: false,
             tls_config,
         };
 

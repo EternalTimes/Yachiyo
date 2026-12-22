@@ -33,7 +33,13 @@ pub struct ProxyProcess {
     pub socks_addr: Option<SocketAddr>,
     pub http_addr: Option<SocketAddr>,
     logs: Arc<Mutex<Vec<String>>>,
+    auto_ipc_path: Option<std::path::PathBuf>,
 }
+
+/// Synchronizes short-lived port-probe `bind()` calls against `Command::spawn()` so that
+/// on macOS (which lacks atomic `SOCK_CLOEXEC` in `socket(2)`), a parallel `fork`/`posix_spawn`
+/// cannot inherit a probe `TcpListener` fd before `FD_CLOEXEC` is applied.
+static PORT_PROBE_SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl ProxyProcess {
     /// Helper to find an unused loopback port outside OS ephemeral ranges (20000..32000)
@@ -43,6 +49,9 @@ impl ProxyProcess {
         const BASE: u16 = 20_000;
         const SPAN: u16 = 12_000;
 
+        let _guard = PORT_PROBE_SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let pid_offset = ((std::process::id() as u16).wrapping_mul(131)) % SPAN;
         for _ in 0..SPAN {
             let seq = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
@@ -100,6 +109,27 @@ impl ProxyProcess {
             cmd.arg(arg);
         }
 
+        // Isolate IPC socket per test instance unless the caller explicitly passed one,
+        // preventing parallel E2E tests from contending on `/tmp/yachiyo.sock`.
+        let has_explicit_ipc = config
+            .extra_args
+            .iter()
+            .any(|a| a == "--ipc-path" || a == "--socket" || a.starts_with("--ipc-path="));
+        let auto_ipc_path = if has_explicit_ipc {
+            None
+        } else {
+            static IPC_SEQ: AtomicU16 = AtomicU16::new(1);
+            let seq = IPC_SEQ.fetch_add(1, Ordering::Relaxed);
+            #[cfg(unix)]
+            let base = std::path::PathBuf::from("/tmp");
+            #[cfg(not(unix))]
+            let base = std::env::temp_dir();
+            let path = base.join(format!("ye2e-{}-{seq}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            cmd.arg("--ipc-path").arg(&path);
+            Some(path)
+        };
+
         // If no explicit listener argument is provided, default mixed is 127.0.0.1:18484
         if mixed.is_none() && socks.is_none() && http.is_none() {
             mixed = Some("127.0.0.1:18484".parse().unwrap());
@@ -108,9 +138,13 @@ impl ProxyProcess {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn yachiyo binary at {}: {}", bin_path, e))?;
+        let mut child = {
+            let _guard = PORT_PROBE_SPAWN_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cmd.spawn()
+                .map_err(|e| format!("Failed to spawn yachiyo binary at {}: {}", bin_path, e))?
+        };
 
         let logs = Arc::new(Mutex::new(Vec::new()));
 
@@ -152,6 +186,7 @@ impl ProxyProcess {
             socks_addr: socks,
             http_addr: http,
             logs,
+            auto_ipc_path,
         })
     }
 
@@ -271,6 +306,9 @@ impl Drop for ProxyProcess {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
+        }
+        if let Some(path) = self.auto_ipc_path.take() {
+            let _ = std::fs::remove_file(path);
         }
     }
 }

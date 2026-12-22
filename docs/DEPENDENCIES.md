@@ -2,7 +2,7 @@
 # 第三方依赖与 AGPL-3.0-only 许可证合规审计
 
 决策与依据参考：ADR-001（语言与运行时，见 [DECISIONS.md](DECISIONS.md) §2）、ADR-002（开源许可证，见 [DECISIONS.md](DECISIONS.md) §3）、[LICENSING.md](LICENSING.md)。  
-审计日期：2026-11-18；基准版本：Yachiyo `0.1.0-alpha.0`（Milestone M2 验收闭环）。
+审计日期：2026-12-22；基准版本：Yachiyo `0.1.0-alpha.0`（Milestone M3 进行中，同步 PR #4 依赖更新）。
 
 ---
 
@@ -44,14 +44,14 @@
 
 | 依赖名称 | 声明版本约束 | 锁定版本 (`Cargo.lock`) | SPDX 许可证 | 引入模块及启用特性 | 项目内核心用途 | AGPL-3.0-only 兼容性与依据 |
 |---|---|---|---|---|---|---|
-| **tokio** | `^1.43` | `1.54.1` | `MIT` | `yachiyo-core` (`net`, `io-util`, `time`, `sync`, `rt`)<br>`yachiyo-inbound` (`net`, `io-util`, `time`, `sync`)<br>`yachiyo-cli` (`rt-multi-thread`, `net`, `io-util`, `time`, `sync`, `signal`, `macros`)<br>`yachiyo-e2e` (`rt-multi-thread`, `net`, `io-util`, `time`, `sync`, `process`, `macros`) | 异步运行时内核、TCP / Unix Socket 监听与拨号、定时器（握手/连接/空闲/排空超时）、并发控制及信号监听 | **完全兼容**。MIT 为 FSF 明确确认兼容 AGPLv3 的宽松许可，保留原版权声明与免责声明即可。 |
+| **tokio** | `^1.43` | `1.54.1` | `MIT` | `yachiyo-core` (`net`, `io-util`, `time`, `sync`, `rt`, `macros`)<br>`yachiyo-inbound` (`net`, `io-util`, `time`, `sync`)<br>`yachiyo-cli` (`rt-multi-thread`, `net`, `io-util`, `time`, `sync`, `signal`, `macros`)<br>`yachiyo-e2e` (`rt-multi-thread`, `net`, `io-util`, `time`, `sync`, `process`, `macros`) | 异步运行时内核、TCP / UDP / Unix Socket 监听与拨号、定时器（握手/连接/空闲/排空超时）、并发控制及信号监听 | **完全兼容**。MIT 为 FSF 明确确认兼容 AGPLv3 的宽松许可，保留原版权声明与免责声明即可。 |
 | **tracing** | `^0.1` | `0.1.44` | `MIT` | `yachiyo-core` (`std`)<br>`yachiyo-inbound` (`std`)<br>`yachiyo-cli` (`std`) | 结构化诊断与事件埋点；严格遵守零载荷日志策略，不记录口令与数据载荷 | **完全兼容**。MIT 许可。 |
 | **tracing-subscriber** | `^0.3` | `0.3.23` | `MIT` | `yachiyo-cli` (`fmt`, `env-filter`, `ansi`) | 日志过滤与终端格式化订阅器，支持 `RUST_LOG` 与 `--log-level` | **完全兼容**。MIT 许可。 |
 | **clap** | `^4.5` | `4.6.7` | `MIT OR Apache-2.0` | `yachiyo-cli` (`derive`, `std`, `help`, `usage`) | CLI 参数与诊断子命令（`status` / `nodes` / `connections` / `stats` / `ping`）解析 | **完全兼容**。MIT 与 Apache-2.0 双许可均与 AGPLv3 兼容。 |
 | **thiserror** | `^2.0` | `2.0.21` | `MIT OR Apache-2.0` | `yachiyo-core`<br>`yachiyo-inbound`<br>`yachiyo-cli` | 强类型错误枚举与 `Display` / `Error` 派生 | **完全兼容**。MIT / Apache-2.0 双许可。 |
 | **serde** | `^1.0` | `1.0.229` | `MIT OR Apache-2.0` | `yachiyo-core` (`derive`) | 原生配置 schema 反序列化与 `deny_unknown_fields` 严格校验 | **完全兼容**。MIT / Apache-2.0 双许可。 |
 | **serde_yml** | `^0.0.13` | `0.0.13` | `MIT OR Apache-2.0` | `yachiyo-core` | 原生 YAML 配置解析（配合前置文件体积、嵌套深度与锚点/别名拦截） | **完全兼容**。MIT / Apache-2.0 双许可。 |
-| **rustls** | `^0.23` | `0.23.26` | `Apache-2.0 OR ISC OR MIT` | `yachiyo-core` (`ring`, `std`, `tls12`)<br>`yachiyo-e2e` (dev, 同上) | Trojan TCP 出站的现代 TLS 1.2 / 1.3 客户端协议栈与证书校验配置 | **完全兼容**。三选一宽松许可（MIT / ISC / Apache-2.0）均兼容 AGPLv3。 |
+| **rustls** | `^0.23` | `0.23.28` | `Apache-2.0 OR ISC OR MIT` | `yachiyo-core` (`ring`, `std`, `tls12`)<br>`yachiyo-e2e` (dev, 同上) | Trojan 出站与 DoT/DoH 的现代 TLS 客户端协议栈与证书校验配置 | **完全兼容**。三选一宽松许可（MIT / ISC / Apache-2.0）均兼容 AGPLv3。 |
 | **tokio-rustls** | `^0.26` | `0.26.2` | `MIT OR Apache-2.0` | `yachiyo-core` (`ring`, `tls12`)<br>`yachiyo-e2e` (dev, 同上) | 将 `rustls` 连接器适配为 Tokio `AsyncRead` / `AsyncWrite` 流（支持 TLS `close_notify` 半关闭） | **完全兼容**。MIT / Apache-2.0 双许可。 |
 | **rustls-pki-types** | `^1` | `1.11.0` | `MIT OR Apache-2.0` | `yachiyo-core` (`std`)<br>`yachiyo-e2e` (dev, `std`) | TLS `ServerName`（SNI / IP）、`CertificateDer` 与私钥基础类型定义 | **完全兼容**。MIT / Apache-2.0 双许可。 |
 | **webpki-roots** | `^0.26` | `0.26.10` | `CDLA-Permissive-2.0` | `yachiyo-core` | Mozilla CA 根证书信任锚静态数据集，供默认开启的 TLS 服务端证书校验使用 | **完全兼容**。Linux 基金会宽松数据许可，仅要求共享数据时附带 `CDLA-Permissive-2.0` 协议文本，对编译产物与源码公开无排他限制。 |
@@ -114,9 +114,9 @@
 | 28 | `regex-syntax` | `0.8.11` | `MIT OR Apache-2.0` | `regex-automata` | 兼容 |
 | 29 | `ring` | `0.17.14` | `Apache-2.0 AND ISC` | `rustls`, `rustls-webpki`, `yachiyo-e2e` | 兼容（见 §4.2） |
 | 30 | `rustc-hash` | `2.1.3` | `Apache-2.0 OR MIT` | `noyalib` | 兼容 |
-| 31 | `rustls` | `0.23.26` | `Apache-2.0 OR ISC OR MIT` | `tokio-rustls`, `yachiyo-core`, `yachiyo-e2e` | 兼容 |
+| 31 | `rustls` | `0.23.28` | `Apache-2.0 OR ISC OR MIT` | `tokio-rustls`, `yachiyo-core`, `yachiyo-e2e` | 兼容 |
 | 32 | `rustls-pki-types` | `1.11.0` | `MIT OR Apache-2.0` | `rustls`, `rustls-webpki`, `webpki-roots`, `yachiyo-core`, `yachiyo-e2e` | 兼容 |
-| 33 | `rustls-webpki` | `0.103.1` | `ISC` | `rustls` | 兼容 |
+| 33 | `rustls-webpki` | `0.103.3` | `ISC` | `rustls` | 兼容 |
 | 34 | `serde` | `1.0.229` | `MIT OR Apache-2.0` | `indexmap`, `noyalib`, `serde_yml`, `yachiyo-core` | 兼容 |
 | 35 | `serde_core` | `1.0.229` | `MIT OR Apache-2.0` | `indexmap`, `serde` | 兼容 |
 | 36 | `serde_derive` | `1.0.229` | `MIT OR Apache-2.0` | `serde`, `serde_core`（编译期过程宏） | 兼容 |

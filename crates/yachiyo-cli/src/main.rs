@@ -70,10 +70,22 @@ pub async fn run() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // 5. Initialize connection concurrency tracker and reload baseline
+    // 5. Register OS termination signals BEFORE binding sockets so early SIGTERM/SIGINT
+    //    always routes through graceful drain rather than the default OS signal disposition.
+    let term_signals = match signal::TerminationSignals::register() {
+        Ok(s) => s,
+        Err(err) => {
+            error!(error = %err, "failed to register termination signal handlers");
+            eprintln!("Error registering signal handlers: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // 6. Initialize connection concurrency tracker and reload baseline
     let tracker = ConnectionTracker::new(runtime.max_connections);
     let reload_baseline = ReloadBaseline::from(&runtime);
     let outbounds = Arc::clone(&runtime.inbound.outbounds);
+    let resolver = Arc::clone(&runtime.inbound.resolver);
 
     // 6. Bind inbound listener sockets (mixed, socks, and/or http)
     let listener = match InboundListener::bind(runtime.inbound, tracker.clone()).await {
@@ -124,7 +136,8 @@ pub async fn run() -> ExitCode {
     });
 
     // 9. Spawn background health checks scoped to active config generation
-    let initial_hc_guard = reload::spawn_generation_health_checks(&outbounds, shutdown_rx.clone());
+    let initial_hc_guard =
+        reload::spawn_generation_health_checks(&outbounds, &resolver, shutdown_rx.clone());
 
     // 10. Spawn SIGHUP config reloader (when --config is provided) and inbound accept loops
     let _cli_mode_hc_guard = {
@@ -170,7 +183,7 @@ pub async fn run() -> ExitCode {
                 }
             }
         }
-        sig_res = signal::wait_for_signal() => {
+        sig_res = term_signals.wait() => {
             if let Err(e) = sig_res {
                 error!(error = %e, "failed to register or listen for termination signal; aborting accept loops");
                 let _ = shutdown_tx.send(true);
