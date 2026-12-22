@@ -1217,6 +1217,37 @@ rules:
         .unwrap();
     assert_eq!(tail, b"-final-fin");
 
+    // Verify our pure-Rust X25519MLKEM768 PQ hybrid key exchange negotiates directly with
+    // the independent Xray (Go 1.26 crypto/tls) TLS 1.3 server!
+    {
+        let ca_certs = yachiyo_core::load_ca_certs_from_file(&ca_pem_path).unwrap();
+        let tls_cfg = yachiyo_core::build_tls_client_config_with_options(
+            &["h2".to_string(), "http/1.1".to_string()],
+            false,
+            false,
+            &ca_certs,
+        )
+        .unwrap();
+        let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+        let tcp = TcpStream::connect(xray_addr).await.unwrap();
+        let sni = rustls::pki_types::ServerName::try_from("trojan.example.org").unwrap();
+        let tls_stream = connector
+            .connect(sni, tcp)
+            .await
+            .expect("PQ TLS 1.3 handshake with Xray should succeed");
+        let negotiated_kx = tls_stream
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .expect("negotiated key exchange group should be present");
+        assert_eq!(
+            negotiated_kx.name(),
+            rustls::NamedGroup::X25519MLKEM768,
+            "expected X25519MLKEM768 PQ hybrid negotiation with Go 1.26 Xray server, got {:?}",
+            negotiated_kx.name()
+        );
+    }
+
     proxy.kill().await;
     let _ = xray_child.kill().await;
     echo.stop().await;

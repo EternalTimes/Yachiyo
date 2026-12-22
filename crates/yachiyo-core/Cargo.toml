@@ -17,6 +17,8 @@ rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
 rustls-pki-types = { workspace = true, features = ["std"] }
 webpki-roots = { workspace = true }
+ring = { workspace = true, features = ["std"] }
+ml-kem = { workspace = true, features = ["alloc", "zeroize"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
