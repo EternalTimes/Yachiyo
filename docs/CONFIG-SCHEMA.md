@@ -69,6 +69,7 @@
 - `prefer_ipv4`（可选，`bool`，默认 `true`）：`A` / `AAAA` 双栈并发解析后的首选顺序。
 - `ca_cert`（可选，`string`）：DoT/DoH 自定义受信任 CA 证书路径（PEM/DER，上限 2 MiB）。
 - `skip_cert_verify`（可选，`bool`，默认 `false`）：是否跳过 DoT/DoH TLS 证书校验（默认严格校验）。
+- `allow_tls12`（可选，`bool`，默认 `false`）：默认仅允许 **TLS 1.3** 与现代 AEAD 套件；显式设为 `true` 时额外允许现代 ECDHE+AEAD TLS 1.2，继续禁用静态 RSA、RC4、3DES、AES-CBC 与 MD5/SHA-1。
 
 ### `outbounds`（YAC-008 & M2）
 
@@ -93,6 +94,7 @@
     - `alpn`（可选，`Vec<string>`，默认 `["h2", "http/1.1"]`）：TLS ALPN 协商应用层协议列表。
     - `ca_cert`（可选，`string`）：自定义受信任根证书文件路径（支持 PEM `CERTIFICATE` 或 ASN.1 DER 格式，上限 2 MiB），用于在不关闭证书校验的前提下验证自建 CA 或受控测试服务端证书。
     - `skip_cert_verify`（可选，`bool`，默认 `false`）：是否跳过 TLS 证书合法性校验（仅限受控开发/实验场景显式启用）。
+    - `allow_tls12`（可选，`bool`，默认 `false`）：默认仅启用 **TLS 1.3** + 零弱加密基线；显式设为 `true` 时允许现代 ECDHE+AEAD TLS 1.2（仍禁止静态 RSA、RC4、3DES、AES-CBC 与弱哈希）。
   - `type: selector`（选择策略组）：静态或手动选择候选节点。
     - `outbounds`（必填，`Vec<string>`）：非空候选出站列表（可引用其他已定义的出站节点或 `DIRECT` / `REJECT`）。
     - `selected`（可选，`string`）：初始激活的目标（若省略则默认取 `outbounds` 首项；若指定则必须存在于 `outbounds` 列表中）。

@@ -321,6 +321,20 @@ impl EphemeralPki {
     }
 
     fn build_rustls_acceptor(&self) -> TlsAcceptor {
+        self.build_rustls_acceptor_with_versions(&[
+            &rustls::version::TLS13,
+            &rustls::version::TLS12,
+        ])
+    }
+
+    fn build_tls12_only_acceptor(&self) -> TlsAcceptor {
+        self.build_rustls_acceptor_with_versions(&[&rustls::version::TLS12])
+    }
+
+    fn build_rustls_acceptor_with_versions(
+        &self,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> TlsAcceptor {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let cert_chain = vec![
             CertificateDer::from(self.leaf_cert_der.clone()),
@@ -329,7 +343,7 @@ impl EphemeralPki {
         let key =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.leaf_key_pkcs8_v1_der.clone()));
         let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(versions)
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(cert_chain, key)
@@ -350,9 +364,15 @@ async fn spawn_mock_trojan_server(
     pki: &EphemeralPki,
     expected_password: &str,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    spawn_mock_trojan_server_with_acceptor(pki.build_rustls_acceptor(), expected_password).await
+}
+
+async fn spawn_mock_trojan_server_with_acceptor(
+    acceptor: TlsAcceptor,
+    expected_password: &str,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let acceptor = pki.build_rustls_acceptor();
     let expected_hash = sha224_hex_bytes(expected_password.as_bytes());
 
     let handle = tokio::spawn(async move {
@@ -1198,5 +1218,96 @@ rules:
 
     proxy.kill().await;
     let _ = xray_child.kill().await;
+    echo.stop().await;
+}
+
+#[tokio::test]
+async fn test_trojan_tls13_only_default_rejects_tls12_until_allow_tls12_enabled() {
+    let dir = TempTestDir::new("tls13");
+    let pki = EphemeralPki::generate("trojan-tls12.example.org");
+    let ca_pem_path = dir.path().join("ca.pem");
+    fs::write(
+        &ca_pem_path,
+        encode_pem_runtime("CERTIFICATE", &pki.ca_cert_der),
+    )
+    .unwrap();
+
+    let password = "fixture-tls12-policy-password";
+    let (tls12_addr, _server_handle) =
+        spawn_mock_trojan_server_with_acceptor(pki.build_tls12_only_acceptor(), password).await;
+    let echo = EchoServer::bind_ipv4(EchoMode::BidirectionalEcho)
+        .await
+        .unwrap();
+
+    let mixed_addr = ProxyProcess::get_available_addr();
+    let cfg_path = dir.path().join("tls12_policy.yaml");
+    let yaml = format!(
+        r#"
+schema_version: 1
+listeners:
+  mixed: {mixed_addr}
+outbounds:
+  trojan_strict_tls13:
+    type: trojan
+    server: {tls12_addr}
+    password: {password}
+    sni: trojan-tls12.example.org
+    ca_cert: {}
+    skip_cert_verify: false
+  trojan_optin_tls12:
+    type: trojan
+    server: {tls12_addr}
+    password: {password}
+    sni: trojan-tls12.example.org
+    ca_cert: {}
+    skip_cert_verify: false
+    allow_tls12: true
+rules:
+  - DOMAIN,strict.example.org,trojan_strict_tls13
+  - DOMAIN,optin.example.org,trojan_optin_tls12
+  - MATCH,REJECT
+"#,
+        ca_pem_path.display(),
+        ca_pem_path.display()
+    );
+    fs::write(&cfg_path, yaml).unwrap();
+
+    let mut proxy = ProxyProcess::start(ProxyConfig {
+        mixed_addr: Some(mixed_addr),
+        extra_args: vec!["--config".into(), cfg_path.to_string_lossy().into()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // 1. Default TLS 1.3-only outbound MUST reject the TLS 1.2-only server (502 Bad Gateway)
+    {
+        let mut client = TcpStream::connect(mixed_addr).await.unwrap();
+        let req = format!(
+            "CONNECT strict.example.org:{} HTTP/1.1\r\nHost: strict.example.org:{}\r\n\r\n",
+            echo.port(),
+            echo.port()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let (status, _, _) = read_http_response(&mut client).await.unwrap();
+        assert_eq!(
+            status, 502,
+            "default TLS 1.3-only Trojan outbound must reject TLS 1.2-only server"
+        );
+    }
+
+    // 2. Explicit allow_tls12: true outbound MUST succeed against the modern ECDHE+AEAD TLS 1.2 server
+    {
+        let mut s = socks5_connect(
+            mixed_addr,
+            &TargetDestination::Domain("optin.example.org".into(), echo.port()),
+            TEST_TIMEOUT,
+        )
+        .await
+        .expect("allow_tls12: true Trojan outbound should connect to modern TLS 1.2 server");
+        echo_roundtrip(&mut s, b"opt-in-modern-tls12-aead").await;
+    }
+
+    proxy.kill().await;
     echo.stop().await;
 }

@@ -8,7 +8,9 @@
 - **当前进行阶段**：**M3（`v0.2`）**——`in-progress`：
   - **M3.1（显式 UDP 代理链路）**：`done`。已完成 SOCKS5 `UDP ASSOCIATE`（`0x03`）入站、按数据报目标顺序规则求值、`DIRECT` / `REJECT` / `SOCKS5` UDP（含 RFC 1929 认证）/ `Trojan` UDP（`0x03` + 严格 TLS）出站、有界会话上限（`limits.max_udp_sessions`）与空闲超时（`timeouts.udp_idle_secs`）、Tier 10 端到端及独立 `Xray` Trojan UDP 互通测试。
   - **M3.2（独立 DNS 解析模块）**：`done`。已完成真实 IP 模式独立 DNS 解析器（`UDP` / `TCP` / `DoT` / `DoH`、`bootstrap` 解析隔离防环路、有界 TTL 缓存与负缓存、显式 `fallback` 不静默退回系统解析器、`SIGHUP` 热重载及 IPC `status` 遥测），并通过 Tier 11 端到端测试。
-  - **下一步（M3.3–M3.5）**：普通 HTTP 转发入站与 HTTP 出站、规则扩展（`NETWORK`/`DST-PORT`/`SRC-PORT`/`SRC-IP-CIDR`/`DOMAIN-KEYWORD` + `REJECT-DROP`）、收紧默认 TLS 1.3 + 零弱加密基线，并完成 `YAC-003`（TUN 用户态网络栈与 `D11` TLS/PQ 引擎许可审查）及 `YAC-004` / `D05`（macOS TUN 路线调研，尚未定案）。
+  - **M3.3（普通 HTTP 转发、HTTP 出站与规则扩展）**：`done`。已完成绝对 URI 普通 HTTP 代理转发（剥离 hop-by-hop 头）、`type: http` 出站（RFC 9110 `CONNECT` + RFC 7617 Basic 认证及脱敏）、`DOMAIN-KEYWORD` / `NETWORK` / `DST-PORT` / `SRC-PORT` / `SRC-IP-CIDR` 规则及 `REJECT-DROP` 静默拒绝，并通过 Tier 12 端到端测试。
+  - **M3.4（TLS 1.3 默认基线收紧与 `YAC-003` 审计）**：`done`。已收紧 Trojan 与 DoT/DoH 默认仅允许 TLS 1.3 AEAD 套件（显式 `allow_tls12: true` 仅放开现代 ECDHE+AEAD TLS 1.2），并产出 [YAC-003-TLS-TUN-AUDIT.md](YAC-003-TLS-TUN-AUDIT.md)（`D11` 待维护者 ADR 定案）。
+  - **M3.5 前置调研（`YAC-004` / `D05` macOS TUN 路线）**：调研报告已完成（见 [YAC-004-MACOS-TUN-RESEARCH.md](YAC-004-MACOS-TUN-RESEARCH.md)）；`D05` 仍为 `open`，待维护者定案并授权受控实机网络修改后再实施 macOS TUN 与异常恢复入口。
 
 ## 1. 里程碑总览（`v0.1` → `v1.0`）
 

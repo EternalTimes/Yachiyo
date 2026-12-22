@@ -151,6 +151,8 @@ struct RawDnsConfig {
     ca_cert: Option<String>,
     #[serde(default)]
     skip_cert_verify: bool,
+    #[serde(default)]
+    allow_tls12: bool,
 }
 
 fn default_dns_enable() -> bool {
@@ -203,6 +205,8 @@ enum RawOutboundConfig {
         ca_cert: Option<String>,
         #[serde(default)]
         skip_cert_verify: bool,
+        #[serde(default)]
+        allow_tls12: bool,
     },
     Selector {
         outbounds: Vec<String>,
@@ -730,6 +734,7 @@ impl Config {
                     alpn,
                     ca_cert,
                     skip_cert_verify,
+                    allow_tls12,
                 } => {
                     let server_addr: TargetAddr =
                         server.parse().map_err(|e| ConfigError::InvalidOutbound {
@@ -785,9 +790,10 @@ impl Config {
                         alpn
                     };
                     let sha224_hex = crate::trojan::sha224_hex_bytes(password.as_bytes());
-                    let tls_config = crate::trojan::build_tls_client_config_with_ca(
+                    let tls_config = crate::tls::build_tls_client_config_with_options(
                         &alpn,
                         skip_cert_verify,
+                        allow_tls12,
                         &custom_ca_certs,
                     )
                     .map_err(|e| ConfigError::InvalidOutbound {
@@ -805,6 +811,7 @@ impl Config {
                             alpn,
                             ca_cert: ca_cert_path,
                             skip_cert_verify,
+                            allow_tls12,
                             tls_config,
                         }),
                     );
@@ -910,7 +917,7 @@ impl Config {
         let rules = RuleSet::new(parsed_rules)?;
 
         let dns = match raw.dns {
-            Some(raw_dns) => DnsConfig::build(
+            Some(raw_dns) => DnsConfig::build_with_tls_options(
                 raw_dns.enable,
                 &raw_dns.mode,
                 &raw_dns.nameservers,
@@ -924,6 +931,7 @@ impl Config {
                 raw_dns.prefer_ipv4,
                 raw_dns.ca_cert.map(PathBuf::from),
                 raw_dns.skip_cert_verify,
+                raw_dns.allow_tls12,
             )?,
             None => DnsConfig::default(),
         };

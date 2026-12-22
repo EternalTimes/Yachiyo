@@ -21,7 +21,8 @@ use tokio_rustls::TlsConnector;
 use tracing::debug;
 
 use crate::address::{TargetAddr, TargetHost};
-use crate::trojan::{build_tls_client_config_with_ca, load_ca_certs_from_file};
+use crate::tls::build_tls_client_config_with_options;
+use crate::trojan::load_ca_certs_from_file;
 
 /// Maximum DNS message payload size in bytes (64 KiB - 1).
 pub const MAX_DNS_MESSAGE_BYTES: usize = 65_535;
@@ -367,6 +368,7 @@ pub struct DnsConfig {
     pub prefer_ipv4: bool,
     pub ca_cert: Option<PathBuf>,
     pub skip_cert_verify: bool,
+    pub allow_tls12: bool,
     pub tls_config_dot: Arc<rustls::ClientConfig>,
     pub tls_config_doh: Arc<rustls::ClientConfig>,
 }
@@ -385,6 +387,7 @@ impl PartialEq for DnsConfig {
             && self.prefer_ipv4 == other.prefer_ipv4
             && self.ca_cert == other.ca_cert
             && self.skip_cert_verify == other.skip_cert_verify
+            && self.allow_tls12 == other.allow_tls12
     }
 }
 impl Eq for DnsConfig {}
@@ -393,11 +396,11 @@ impl Default for DnsConfig {
     /// Default configuration when `dns:` is omitted: preserves system resolver mode.
     fn default() -> Self {
         let empty: Vec<String> = Vec::new();
-        let tls_dot =
-            build_tls_client_config_with_ca(&empty, false, &[]).expect("default DoT TLS config");
+        let tls_dot = build_tls_client_config_with_options(&empty, false, false, &[])
+            .expect("default DoT TLS config");
         let alpn_h1 = vec!["http/1.1".to_string()];
-        let tls_doh =
-            build_tls_client_config_with_ca(&alpn_h1, false, &[]).expect("default DoH TLS config");
+        let tls_doh = build_tls_client_config_with_options(&alpn_h1, false, false, &[])
+            .expect("default DoH TLS config");
         Self {
             enable: false,
             nameservers: vec![DnsUpstream::System],
@@ -411,6 +414,7 @@ impl Default for DnsConfig {
             prefer_ipv4: true,
             ca_cert: None,
             skip_cert_verify: false,
+            allow_tls12: false,
             tls_config_dot: tls_dot,
             tls_config_doh: tls_doh,
         }
@@ -418,7 +422,7 @@ impl Default for DnsConfig {
 }
 
 impl DnsConfig {
-    /// Validates raw parameters and constructs a `DnsConfig`.
+    /// Validates raw parameters and constructs a `DnsConfig` using Yachiyo's default TLS 1.3 baseline.
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         enable: bool,
@@ -434,6 +438,42 @@ impl DnsConfig {
         prefer_ipv4: bool,
         ca_cert: Option<PathBuf>,
         skip_cert_verify: bool,
+    ) -> Result<Self, DnsConfigError> {
+        Self::build_with_tls_options(
+            enable,
+            mode,
+            nameservers_raw,
+            fallback_raw,
+            bootstrap_raw,
+            timeout_secs,
+            cache_size,
+            min_ttl_secs,
+            max_ttl_secs,
+            negative_ttl_secs,
+            prefer_ipv4,
+            ca_cert,
+            skip_cert_verify,
+            false,
+        )
+    }
+
+    /// Validates raw parameters and constructs a `DnsConfig` with explicit TLS version options.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_tls_options(
+        enable: bool,
+        mode: &str,
+        nameservers_raw: &[String],
+        fallback_raw: &[String],
+        bootstrap_raw: &[String],
+        timeout_secs: u64,
+        cache_size: usize,
+        min_ttl_secs: u64,
+        max_ttl_secs: u64,
+        negative_ttl_secs: u64,
+        prefer_ipv4: bool,
+        ca_cert: Option<PathBuf>,
+        skip_cert_verify: bool,
+        allow_tls12: bool,
     ) -> Result<Self, DnsConfigError> {
         if !mode.eq_ignore_ascii_case("real-ip") {
             return Err(DnsConfigError::UnsupportedMode {
@@ -526,12 +566,20 @@ impl DnsConfig {
 
         let dot_alpn = vec!["dot".to_string()];
         let doh_alpn = vec!["http/1.1".to_string()];
-        let tls_config_dot =
-            build_tls_client_config_with_ca(&dot_alpn, skip_cert_verify, &custom_ca_certs)
-                .map_err(|e| DnsConfigError::TlsConfig(e.to_string()))?;
-        let tls_config_doh =
-            build_tls_client_config_with_ca(&doh_alpn, skip_cert_verify, &custom_ca_certs)
-                .map_err(|e| DnsConfigError::TlsConfig(e.to_string()))?;
+        let tls_config_dot = build_tls_client_config_with_options(
+            &dot_alpn,
+            skip_cert_verify,
+            allow_tls12,
+            &custom_ca_certs,
+        )
+        .map_err(|e| DnsConfigError::TlsConfig(e.to_string()))?;
+        let tls_config_doh = build_tls_client_config_with_options(
+            &doh_alpn,
+            skip_cert_verify,
+            allow_tls12,
+            &custom_ca_certs,
+        )
+        .map_err(|e| DnsConfigError::TlsConfig(e.to_string()))?;
 
         Ok(Self {
             enable,
@@ -546,6 +594,7 @@ impl DnsConfig {
             prefer_ipv4,
             ca_cert,
             skip_cert_verify,
+            allow_tls12,
             tls_config_dot,
             tls_config_doh,
         })

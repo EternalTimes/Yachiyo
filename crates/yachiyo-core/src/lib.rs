@@ -16,6 +16,7 @@ pub mod outbound;
 pub mod resolver;
 pub mod rule;
 pub mod socks5_outbound;
+pub mod tls;
 pub mod trojan;
 pub mod udp;
 
@@ -47,6 +48,7 @@ pub use resolver::{
 };
 pub use rule::{IpCidr, Policy, PortRange, Rule, RuleError, RuleEvalContext, RuleMatch, RuleSet};
 pub use socks5_outbound::{Socks5Auth, Socks5Dialer, Socks5OutboundConfig, Socks5UdpAssociation};
+pub use tls::{build_tls_client_config_with_options, modern_crypto_provider};
 pub use trojan::{
     SkipServerVerification, TROJAN_CMD_CONNECT, TROJAN_CMD_UDP_ASSOCIATE, TrojanDialer,
     TrojanOutboundConfig, build_tls_client_config, build_tls_client_config_with_ca,

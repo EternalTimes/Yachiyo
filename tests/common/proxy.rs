@@ -36,6 +36,11 @@ pub struct ProxyProcess {
     auto_ipc_path: Option<std::path::PathBuf>,
 }
 
+/// Synchronizes short-lived port-probe `bind()` calls against `Command::spawn()` so that
+/// on macOS (which lacks atomic `SOCK_CLOEXEC` in `socket(2)`), a parallel `fork`/`posix_spawn`
+/// cannot inherit a probe `TcpListener` fd before `FD_CLOEXEC` is applied.
+static PORT_PROBE_SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl ProxyProcess {
     /// Helper to find an unused loopback port outside OS ephemeral ranges (20000..32000)
     /// to avoid TOCTOU collisions with parallel tests and outbound client sockets.
@@ -44,6 +49,9 @@ impl ProxyProcess {
         const BASE: u16 = 20_000;
         const SPAN: u16 = 12_000;
 
+        let _guard = PORT_PROBE_SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let pid_offset = ((std::process::id() as u16).wrapping_mul(131)) % SPAN;
         for _ in 0..SPAN {
             let seq = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
@@ -112,11 +120,11 @@ impl ProxyProcess {
         } else {
             static IPC_SEQ: AtomicU16 = AtomicU16::new(1);
             let seq = IPC_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "yachiyo-e2e-ipc-{}-{}.sock",
-                std::process::id(),
-                seq
-            ));
+            #[cfg(unix)]
+            let base = std::path::PathBuf::from("/tmp");
+            #[cfg(not(unix))]
+            let base = std::env::temp_dir();
+            let path = base.join(format!("ye2e-{}-{seq}.sock", std::process::id()));
             let _ = std::fs::remove_file(&path);
             cmd.arg("--ipc-path").arg(&path);
             Some(path)
@@ -130,9 +138,13 @@ impl ProxyProcess {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn yachiyo binary at {}: {}", bin_path, e))?;
+        let mut child = {
+            let _guard = PORT_PROBE_SPAWN_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cmd.spawn()
+                .map_err(|e| format!("Failed to spawn yachiyo binary at {}: {}", bin_path, e))?
+        };
 
         let logs = Arc::new(Mutex::new(Vec::new()));
 

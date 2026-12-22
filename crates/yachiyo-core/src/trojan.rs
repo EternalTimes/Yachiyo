@@ -477,7 +477,7 @@ pub fn load_ca_certs_from_file(
     load_ca_certs_from_bytes(&raw)
 }
 
-/// Constructs a cached `rustls::ClientConfig` using `ring` crypto provider and WebPKI roots.
+/// Constructs a cached `rustls::ClientConfig` enforcing Yachiyo's TLS 1.3-only default baseline.
 pub fn build_tls_client_config(
     alpn: &[String],
     skip_cert_verify: bool,
@@ -485,45 +485,14 @@ pub fn build_tls_client_config(
     build_tls_client_config_with_ca(alpn, skip_cert_verify, &[])
 }
 
-/// Constructs a cached `rustls::ClientConfig` using `ring` crypto provider, WebPKI roots,
-/// and any additional custom X.509 CA certificates.
+/// Constructs a cached `rustls::ClientConfig` enforcing Yachiyo's TLS 1.3-only default baseline
+/// with WebPKI roots and optional custom X.509 CA certificates.
 pub fn build_tls_client_config_with_ca(
     alpn: &[String],
     skip_cert_verify: bool,
     custom_ca_certs: &[CertificateDer<'static>],
 ) -> Result<Arc<rustls::ClientConfig>, std::io::Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
-
-    let mut root_store =
-        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    for cert in custom_ca_certs {
-        root_store.add(cert.clone()).map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("invalid CA certificate: {e}"),
-            )
-        })?;
-    }
-
-    let mut config = if skip_cert_verify {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(SkipServerVerification::new(provider)))
-            .with_no_client_auth()
-    } else {
-        builder
-            .with_root_certificates(root_store)
-            .with_no_client_auth()
-    };
-
-    if !alpn.is_empty() {
-        config.alpn_protocols = alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
-    }
-
-    Ok(Arc::new(config))
+    crate::tls::build_tls_client_config_with_options(alpn, skip_cert_verify, false, custom_ca_certs)
 }
 
 // ============================================================================
@@ -547,6 +516,8 @@ pub struct TrojanOutboundConfig {
     pub ca_cert: Option<PathBuf>,
     /// Whether to skip TLS certificate verification.
     pub skip_cert_verify: bool,
+    /// Whether to explicitly permit modern ECDHE+AEAD TLS 1.2 in addition to TLS 1.3 (default: false).
+    pub allow_tls12: bool,
     /// Cached TLS client configuration.
     pub tls_config: Arc<rustls::ClientConfig>,
 }
@@ -561,6 +532,7 @@ impl fmt::Debug for TrojanOutboundConfig {
             .field("alpn", &self.alpn)
             .field("ca_cert", &self.ca_cert)
             .field("skip_cert_verify", &self.skip_cert_verify)
+            .field("allow_tls12", &self.allow_tls12)
             .finish()
     }
 }
@@ -574,6 +546,7 @@ impl PartialEq for TrojanOutboundConfig {
             && self.alpn == other.alpn
             && self.ca_cert == other.ca_cert
             && self.skip_cert_verify == other.skip_cert_verify
+            && self.allow_tls12 == other.allow_tls12
     }
 }
 impl Eq for TrojanOutboundConfig {}
@@ -861,6 +834,7 @@ mod tests {
             alpn: vec!["h2".to_string()],
             ca_cert: None,
             skip_cert_verify: true,
+            allow_tls12: false,
             tls_config,
         };
 
