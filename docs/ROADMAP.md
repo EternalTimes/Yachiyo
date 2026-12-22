@@ -5,12 +5,16 @@
 - **已完成阶段**：
   - **M1（`v0.1-alpha`）**：`done`。CLI、原生 YAML 配置、mixed / SOCKS5 / HTTP CONNECT TCP 入站、`DIRECT` / `REJECT` / SOCKS5 TCP 出站、顺序规则及 Tier 1–6 端到端测试均已通过。
   - **M2（`v0.1` 代码与互通/负载基线）**：`done`（8 小时无人值守浸泡入口已就绪，待挂机跑满）。已完成 `SIGHUP` 原子配置快照热重载、`Selector` / `UrlTest` / `Fallback` 策略组与主动 HTTP 204 探针、Unix 域套接字 IPC 状态与诊断、Trojan TCP 出站（支持 `ca_cert` 严格证书校验）、全量依赖许可审计（见 [DEPENDENCIES.md](DEPENDENCIES.md)）、与独立 `Xray 26.3.27` 服务端互通测试（Tier 9）及四阶段可重复负载基线测量（见 [BENCHMARKS.md](BENCHMARKS.md)）。
-- **当前进行阶段**：**M3（`v0.2`）**——`in-progress`：
+- **当前进行阶段**：**M3 剩余（`D05` macOS TUN 待定案） & M4（`v0.3`）**——`in-progress`：
   - **M3.1（显式 UDP 代理链路）**：`done`。已完成 SOCKS5 `UDP ASSOCIATE`（`0x03`）入站、按数据报目标顺序规则求值、`DIRECT` / `REJECT` / `SOCKS5` UDP（含 RFC 1929 认证）/ `Trojan` UDP（`0x03` + 严格 TLS）出站、有界会话上限（`limits.max_udp_sessions`）与空闲超时（`timeouts.udp_idle_secs`）、Tier 10 端到端及独立 `Xray` Trojan UDP 互通测试。
   - **M3.2（独立 DNS 解析模块）**：`done`。已完成真实 IP 模式独立 DNS 解析器（`UDP` / `TCP` / `DoT` / `DoH`、`bootstrap` 解析隔离防环路、有界 TTL 缓存与负缓存、显式 `fallback` 不静默退回系统解析器、`SIGHUP` 热重载及 IPC `status` 遥测），并通过 Tier 11 端到端测试。
   - **M3.3（普通 HTTP 转发、HTTP 出站与规则扩展）**：`done`。已完成绝对 URI 普通 HTTP 代理转发（剥离 hop-by-hop 头）、`type: http` 出站（RFC 9110 `CONNECT` + RFC 7617 Basic 认证及脱敏）、`DOMAIN-KEYWORD` / `NETWORK` / `DST-PORT` / `SRC-PORT` / `SRC-IP-CIDR` 规则及 `REJECT-DROP` 静默拒绝，并通过 Tier 12 端到端测试。
-  - **M3.4（TLS 1.3 默认基线收紧与 `YAC-003` 审计）**：`done`。已收紧 Trojan 与 DoT/DoH 默认仅允许 TLS 1.3 AEAD 套件（显式 `allow_tls12: true` 仅放开现代 ECDHE+AEAD TLS 1.2），并产出 [YAC-003-TLS-TUN-AUDIT.md](YAC-003-TLS-TUN-AUDIT.md)（`D11` 待维护者 ADR 定案）。
-  - **M3.5 前置调研（`YAC-004` / `D05` macOS TUN 路线）**：调研报告已完成（见 [YAC-004-MACOS-TUN-RESEARCH.md](YAC-004-MACOS-TUN-RESEARCH.md)）；`D05` 仍为 `open`，待维护者定案并授权受控实机网络修改后再实施 macOS TUN 与异常恢复入口。
+  - **M3.4（TLS 1.3 默认基线收紧、`YAC-003` 审计与 ADR-003 定案）**：`done`。已接受 **ADR-003**（`D11`，纯 `AGPL-3.0-only` 路线：`rustls 0.23.49` + `ring` + 纯 Rust `ml-kem`，禁用 `aws-lc-sys`/BoringSSL，清零全部 8 项 Dependabot 安全警报）。
+  - **M3.5 前置调研（`YAC-004` / `D05` macOS TUN 路线）**：调研报告已完成（见 [YAC-004-MACOS-TUN-RESEARCH.md](YAC-004-MACOS-TUN-RESEARCH.md)）；`D05` 仍保持 `open`，待维护者定案并授权受控实机网络修改后再实施 macOS TUN 与异常恢复入口。
+  - **M4.1（纯 Rust 后量子混合密钥交换 `X25519MLKEM768`）**：`done`。已通过 `ml-kem` + `ring::X25519` 实现 `rustls` `SupportedKxGroup`（`0x11ec`）并默认置于 TLS 1.3 首选组，已实测与本地 `Xray 26.3.27`（Go 1.26.1）实时协商 `X25519MLKEM768`。
+  - **M4.2（Shadowsocks AEAD & AEAD-2022 出站）**：`done`。已实现经典 AEAD（`aes-128-gcm` / `aes-256-gcm` / `chacha20-ietf-poly1305`）与 SIP022 AEAD-2022（`2022-blake3-aes-128-gcm` / `2022-blake3-aes-256-gcm` / `2022-blake3-chacha20-poly1305`）TCP/UDP 出站（硬性拒绝弱流加密），全 6 套件均已通过 Tier 13 及独立 `Xray` TCP/UDP 互通验证。
+  - **M4.3（RFC 6455 WebSocket 传输与 VLESS + TLS/WS 出站）**：`done`。已实现纯 Rust RFC 6455 WebSocket 传输层（正交挂载于 VLESS 与 Trojan）及标准 VLESS v0 TCP/UDP 出站（自动继承 TLS 1.3 + `X25519MLKEM768`），并通过 Tier 14 自包含 Mock 与独立 `Xray` 互通验证。
+  - **M4 后续待推进**：REALITY、主流软件对齐 TLS `ClientHello` Profile（纯 Rust `rustls` 路径）、Rule-Set / GeoIP / GeoSite、远端订阅安全更新与 Mihomo 配置翻译层。
 
 ## 1. 里程碑总览（`v0.1` → `v1.0`）
 

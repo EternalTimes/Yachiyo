@@ -2,7 +2,7 @@
 # YAC-003：TLS / 后量子密码引擎（`D11`）与用户态 TUN / TCP-IP 栈许可及技术审计
 
 - **任务编号**：`YAC-003`（对应 [ROADMAP.md](ROADMAP.md) §3 与 [DECISIONS.md](DECISIONS.md) `D11` / `D05` / `ADR-002`）
-- **状态**：调研与审计完成，供维护者正式形成 `D11` / `D05` ADR；**本文结论不替代维护者决策，`D11` 与 `D05` 仍保持 `open`**。
+- **状态**：审计完成；维护者已于 2026-12-22 正式接受 **`D11` / `ADR-003`（纯 `AGPL-3.0-only` 路径 A）**，见 [DECISIONS.md](DECISIONS.md) §4。`D05`（macOS TUN 路线）仍保持 `open`。
 - **审计日期**：2026-12-22
 - **核心约束**：原创代码与组合产物遵循 `AGPL-3.0-only`（[LICENSING.md](LICENSING.md)），禁止未经明确授权引入与 `AGPL-3.0-only` 冲突的许可条款（尤其是旧版 OpenSSL / SSLeay 四句式广告条款）；协议与密码库选型须以真实仓库/crates.io 声明与可验证测试为依据。
 
@@ -39,17 +39,18 @@
 >
 > 根据 FSF 对 GNU GPLv3 / AGPLv3 第 7 条的官方解释，旧版 OpenSSL 许可第 3 条（广告条款）属于不允许施加的附加限制，**在未声明 OpenSSL 链接例外（Additional Permission under AGPLv3 §7）的情况下，不能将纯 `AGPL-3.0-only` 代码与受旧 OpenSSL 广告条款覆盖的组件静态链接分发**。
 
-### 2.2 面向 `D11` 的可行决策路径（待维护者择一形成 ADR）
+### 2.2 面向 `D11` 的决策路径与定案结论（已接受路径 A：`ADR-003`）
 
-1. **路径 A（纯 `AGPL-3.0-only` 无例外路线，合规最干净）**：
+1. **路径 A（纯 `AGPL-3.0-only` 无例外路线 — 已于 2026-12-22 定案为 `ADR-003`）**：
    - 保持 `rustls` + `ring` 作为默认 TLS 1.3 引擎（M3.4 已完成零弱加密基线收紧）。
-   - M4 阶段通过 `rustls` 的 `SupportedKxGroup` 扩展点结合纯 Rust `Apache-2.0`/`MIT` 的 ML-KEM 实现（如 `libcrux-ml-kem` 或 `ml-kem`）落地 `X25519MLKEM768` 后量子混合密钥交换，并以真实本地抓包对照主流软件验证 ClientHello 一致性。
-   - **优点**：完全不触碰旧 OpenSSL 广告条款，不需要修改项目许可证附加条款，构建链轻量。
-   - **代价**：若 M4 抓包验证发现某些强指纹对抗场景必须依赖 GREASE / 扩展顺序精确对齐，仅靠标准 `rustls` 可能不足。
-2. **路径 B（保留 `AGPL-3.0-only` + 显式添加 Section 7 OpenSSL/BoringSSL/AWS-LC 链接例外）**：
-   - 趁当前仍为单维护者原创代码阶段（无外部未签署许可例外的第三方贡献者），按 FSF 规范为原创代码追加 AGPL-3.0-only Section 7 附加许可，允许与 `aws-lc-sys` / BoringSSL 组合分发。
-   - **优点**：可直接使用 `rustls + aws-lc-rs`（原生 `X25519MLKEM768` + 后续 ML-DSA）或按需评估 `boring2`。
-   - **代价**：改变了 [ADR-002](DECISIONS.md) 的纯粹 `AGPL-3.0-only` 边界，须由项目维护者明确签署决定，并承担 CMake/C++ 构建复杂度。
+   - 通过 `rustls` 的 `SupportedKxGroup` 扩展点结合纯 Rust `Apache-2.0 OR MIT` 的 `ml-kem`（或备选 `libcrux-ml-kem` `Apache-2.0`）落地 `X25519MLKEM768` 后量子混合密钥交换，并以本地独立服务端（Go 1.26 / Xray）实测验证。
+   - M4 后续对齐 Chrome / Safari（含微信内标准 HTTPS 流量所用的浏览器/系统栈）握手指纹时，采用 Go `uTLS` 同款思路在极简 `rustls` 补丁层定制 `ClientHello` 序列化，配对上层 HTTP/2 `SETTINGS` 对齐与本地抓包验证。
+   - **优点**：完全不触碰旧 OpenSSL 广告条款，不修改 `AGPL-3.0-only` 许可证边界，构建链轻量，且便于后续 VLESS + REALITY 握手定制。
+   - **代价**：上游 `rustls` 发版时需同步维护薄 `ClientHello` 补丁。
+2. **备选补充：OpenSSL 3.5+ LTS（`Apache-2.0`，未选用）**：
+   - OpenSSL 自 3.0 起已切换为纯 `Apache-2.0`（无旧广告条款），且 3.5 LTS 原生支持 `X25519MLKEM768` 与 `ML-DSA`；但引入 C FFI 复杂度且无法满足 Chrome 级 `ClientHello` 扩展排布，故不作为主路线。
+3. **路径 B（`AGPL-3.0-only` + §7 链接例外 + `aws-lc-rs` / BoringSSL — 已排除）**：
+   - 因维护者明确要求坚持纯粹 `AGPL-3.0-only`，主工作区禁止引入 `aws-lc-sys` 与 BoringSSL。
 
 ---
 
@@ -74,5 +75,5 @@
 
 ## 4. 下一步进入 ADR 的前置验收项
 
-- **`D11` 定案前**：由维护者拍板选择路径 A（纯 `AGPL-3.0-only` + `rustls` + 纯 Rust ML-KEM）或路径 B（`AGPL-3.0-only` + Section 7 链接例外 + `aws-lc-rs`），并在 M4 首项任务完成本地 Wireshark/tshark 抓包对照实验。
+- **`D11` / `ADR-003`（已接受）**：按路径 A 立即落地纯 Rust `X25519MLKEM768` 并完成与独立 Go 1.26 / Xray 服务端实测互通；后续在 M4 开展本地 Wireshark/tshark 抓包对照。
 - **`D05` 定案前**：结合 [YAC-004-MACOS-TUN-RESEARCH.md](YAC-004-MACOS-TUN-RESEARCH.md) 的权限、分发与异常恢复证据，由维护者决定原生 `utun + helper` 还是 `Network Extension`。

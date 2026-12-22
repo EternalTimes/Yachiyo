@@ -60,6 +60,14 @@ path = "tier11_independent_dns.rs"
 name = "tier12_http_and_rules"
 path = "tier12_http_and_rules.rs"
 
+[[test]]
+name = "tier13_shadowsocks"
+path = "tier13_shadowsocks.rs"
+
+[[test]]
+name = "tier14_vless_ws_pq"
+path = "tier14_vless_ws_pq.rs"
+
 [dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync", "process", "macros"] }
 libc = { version = "0.2", optional = false }

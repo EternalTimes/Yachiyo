@@ -20,10 +20,12 @@ use tracing::{debug, info, warn};
 
 use yachiyo_core::{
     ConnMetadata, ConnectionGuard, ConnectionTracker, DiagnosticsTracker, MAX_UDP_PACKET_SIZE,
-    Network, Policy, ResolvePurpose, ResolvedOutbound, Resolver, RuleEvalContext, Socks5Auth,
-    Socks5Dialer, Socks5OutboundConfig, TargetAddr, TargetHost, TrojanDialer, TrojanOutboundConfig,
-    decode_socks5_udp_packet, encode_socks5_udp_packet, encode_trojan_udp_packet,
-    read_trojan_udp_packet, resolve_udp_target_with_resolver,
+    Network, Policy, ResolvePurpose, ResolvedOutbound, Resolver, RuleEvalContext,
+    ShadowsocksCipher, ShadowsocksOutboundConfig, ShadowsocksUdpSession, Socks5Auth, Socks5Dialer,
+    Socks5OutboundConfig, TargetAddr, TargetHost, TrojanDialer, TrojanOutboundConfig, VlessDialer,
+    VlessOutboundConfig, decode_socks5_udp_packet, encode_socks5_udp_packet,
+    encode_trojan_udp_packet, encode_vless_udp_packet, read_trojan_udp_packet,
+    read_vless_udp_packet, resolve_udp_target_with_resolver,
 };
 
 use crate::listener::RuntimeSnapshot;
@@ -40,6 +42,15 @@ enum RelayKey {
     Trojan {
         server: TargetAddr,
         sni: Option<String>,
+    },
+    Shadowsocks {
+        server: TargetAddr,
+        cipher: ShadowsocksCipher,
+    },
+    Vless {
+        server: TargetAddr,
+        sni: Option<String>,
+        target: TargetAddr,
     },
 }
 
@@ -250,6 +261,15 @@ pub async fn run_udp_association(
                         server: cfg.server.clone(),
                         sni: cfg.sni.clone(),
                     },
+                    ResolvedOutbound::Shadowsocks(cfg) => RelayKey::Shadowsocks {
+                        server: cfg.server.clone(),
+                        cipher: cfg.cipher,
+                    },
+                    ResolvedOutbound::Vless(cfg) => RelayKey::Vless {
+                        server: cfg.server.clone(),
+                        sni: cfg.sni.clone(),
+                        target: target.clone(),
+                    },
                 };
 
                 let (target, payload) = if let Some(existing) = relays.get(&relay_key) {
@@ -328,6 +348,35 @@ pub async fn run_udp_association(
                     ResolvedOutbound::Trojan(cfg) => {
                         relay_tasks.spawn(async move {
                             run_trojan_udp_relay(
+                                conn_id,
+                                cfg,
+                                target,
+                                rx,
+                                r_reply_tx,
+                                connect_timeout,
+                                resolver,
+                                r_stop_rx,
+                            )
+                            .await;
+                        });
+                    }
+                    ResolvedOutbound::Shadowsocks(cfg) => {
+                        relay_tasks.spawn(async move {
+                            run_shadowsocks_udp_relay(
+                                conn_id,
+                                cfg,
+                                rx,
+                                r_reply_tx,
+                                connect_timeout,
+                                resolver,
+                                r_stop_rx,
+                            )
+                            .await;
+                        });
+                    }
+                    ResolvedOutbound::Vless(cfg) => {
+                        relay_tasks.spawn(async move {
+                            run_vless_udp_relay(
                                 conn_id,
                                 cfg,
                                 target,
@@ -687,4 +736,141 @@ async fn run_trojan_udp_relay(
     }
 
     let _ = tls_wr.shutdown().await;
+}
+
+async fn run_shadowsocks_udp_relay(
+    conn_id: u64,
+    cfg: ShadowsocksOutboundConfig,
+    mut rx: mpsc::Receiver<(TargetAddr, Vec<u8>)>,
+    reply_tx: mpsc::Sender<(TargetAddr, Vec<u8>)>,
+    connect_timeout: Duration,
+    resolver: Arc<Resolver>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let session = match ShadowsocksUdpSession::connect(cfg.clone(), connect_timeout, resolver).await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            warn!(conn_id, server = %cfg.server, error = %e, "upstream Shadowsocks UDP session setup failed");
+            return;
+        }
+    };
+
+    let mut recv_buf = vec![0u8; MAX_UDP_PACKET_SIZE];
+
+    loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+            }
+            maybe_pkt = rx.recv() => {
+                let Some((target, payload)) = maybe_pkt else {
+                    break;
+                };
+                if let Err(e) = session.send_to(&target, &payload).await {
+                    debug!(conn_id, server = %cfg.server, error = %e, "Shadowsocks UDP send failed");
+                }
+            }
+            recv_res = session.recv_from(&mut recv_buf) => {
+                match recv_res {
+                    Ok((src_target, payload)) => {
+                        if reply_tx.send((src_target, payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        debug!(conn_id, server = %cfg.server, error = %e, "Shadowsocks UDP recv/decrypt failed");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_vless_udp_relay(
+    conn_id: u64,
+    cfg: VlessOutboundConfig,
+    bound_target: TargetAddr,
+    mut rx: mpsc::Receiver<(TargetAddr, Vec<u8>)>,
+    reply_tx: mpsc::Sender<(TargetAddr, Vec<u8>)>,
+    connect_timeout: Duration,
+    resolver: Arc<Resolver>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let stream =
+        match VlessDialer::dial_udp_with_resolver(&cfg, &bound_target, connect_timeout, resolver)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(conn_id, server = %cfg.server, error = %e, "upstream VLESS UDP dial failed");
+                return;
+            }
+        };
+
+    let (mut rd, mut wr) = tokio::io::split(stream);
+
+    loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+            }
+            maybe_pkt = rx.recv() => {
+                let Some((_target, payload)) = maybe_pkt else {
+                    break;
+                };
+                match encode_vless_udp_packet(&payload) {
+                    Ok(frame) => {
+                        if let Err(e) = wr.write_all(&frame).await {
+                            debug!(conn_id, server = %cfg.server, error = %e, "VLESS UDP write failed");
+                            break;
+                        }
+                        if let Err(e) = wr.flush().await {
+                            debug!(conn_id, server = %cfg.server, error = %e, "VLESS UDP flush failed");
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        debug!(conn_id, error = %e, "failed to encode VLESS UDP packet");
+                    }
+                }
+            }
+            read_res = read_vless_udp_packet(&mut rd) => {
+                match read_res {
+                    Ok(Some(payload)) => {
+                        if reply_tx.send((bound_target.clone(), payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        debug!(conn_id, server = %cfg.server, "VLESS UDP stream closed by remote");
+                        break;
+                    }
+                    Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                        debug!(conn_id, server = %cfg.server, "VLESS UDP stream EOF");
+                        break;
+                    }
+                    Err(e) => {
+                        debug!(conn_id, server = %cfg.server, error = %e, "VLESS UDP read failed");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = wr.shutdown().await;
 }

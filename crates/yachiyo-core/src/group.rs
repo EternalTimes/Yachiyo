@@ -22,8 +22,10 @@ use crate::forward::OutboundStream;
 use crate::http_outbound::{HttpDialer, HttpOutboundConfig};
 use crate::outbound::DirectDialer;
 use crate::resolver::{ResolvePurpose, Resolver};
+use crate::shadowsocks::{ShadowsocksDialer, ShadowsocksOutboundConfig};
 use crate::socks5_outbound::{Socks5Dialer, Socks5OutboundConfig};
 use crate::trojan::{TrojanDialer, TrojanOutboundConfig};
+use crate::vless::{VlessDialer, VlessOutboundConfig};
 
 /// Default health check URL for URL-test and fallback groups (Cloudflare 204 endpoint).
 pub const DEFAULT_HEALTH_CHECK_URL: &str = "http://cp.cloudflare.com/generate_204";
@@ -408,6 +410,8 @@ pub enum OutboundTarget {
     Socks5(Socks5OutboundConfig),
     Http(HttpOutboundConfig),
     Trojan(TrojanOutboundConfig),
+    Shadowsocks(ShadowsocksOutboundConfig),
+    Vless(VlessOutboundConfig),
     Selector(Arc<SelectorGroup>),
     UrlTest(Arc<UrlTestGroup>),
     Fallback(Arc<FallbackGroup>),
@@ -422,6 +426,8 @@ impl PartialEq for OutboundTarget {
             (Self::Socks5(a), Self::Socks5(b)) => a == b,
             (Self::Http(a), Self::Http(b)) => a == b,
             (Self::Trojan(a), Self::Trojan(b)) => a == b,
+            (Self::Shadowsocks(a), Self::Shadowsocks(b)) => a == b,
+            (Self::Vless(a), Self::Vless(b)) => a == b,
             (Self::Selector(a), Self::Selector(b)) => a == b,
             (Self::UrlTest(a), Self::UrlTest(b)) => a == b,
             (Self::Fallback(a), Self::Fallback(b)) => a == b,
@@ -440,6 +446,8 @@ pub enum ResolvedOutbound {
     Socks5(Socks5OutboundConfig),
     Http(HttpOutboundConfig),
     Trojan(TrojanOutboundConfig),
+    Shadowsocks(ShadowsocksOutboundConfig),
+    Vless(VlessOutboundConfig),
 }
 
 /// Registry storing all named outbounds and groups, providing recursive resolution.
@@ -522,6 +530,12 @@ impl OutboundRegistry {
                 }
                 Some(OutboundTarget::Trojan(cfg)) => {
                     return Ok((ResolvedOutbound::Trojan(cfg.clone()), chain));
+                }
+                Some(OutboundTarget::Shadowsocks(cfg)) => {
+                    return Ok((ResolvedOutbound::Shadowsocks(cfg.clone()), chain));
+                }
+                Some(OutboundTarget::Vless(cfg)) => {
+                    return Ok((ResolvedOutbound::Vless(cfg.clone()), chain));
                 }
                 Some(OutboundTarget::Selector(group)) => {
                     current_name = group.select();
@@ -791,6 +805,38 @@ impl OutboundRegistry {
                         },
                     );
                 }
+                OutboundTarget::Shadowsocks(cfg) => {
+                    let server_str =
+                        crate::diagnostics::redact_credentials(&cfg.server.to_string());
+                    report.insert(
+                        name.clone(),
+                        NodeHealthReport {
+                            node_type: "shadowsocks".to_string(),
+                            healthy: true,
+                            latency_ms: None,
+                            last_checked_secs_ago: None,
+                            selected: None,
+                            candidates: None,
+                            server: Some(server_str),
+                        },
+                    );
+                }
+                OutboundTarget::Vless(cfg) => {
+                    let server_str =
+                        crate::diagnostics::redact_credentials(&cfg.server.to_string());
+                    report.insert(
+                        name.clone(),
+                        NodeHealthReport {
+                            node_type: "vless".to_string(),
+                            healthy: true,
+                            latency_ms: None,
+                            last_checked_secs_ago: None,
+                            selected: None,
+                            candidates: None,
+                            server: Some(server_str),
+                        },
+                    );
+                }
                 OutboundTarget::Selector(group) => {
                     let sel = group.select();
                     report.insert(
@@ -966,6 +1012,16 @@ pub async fn probe_leaf_with_resolver(
         }
         ResolvedOutbound::Trojan(cfg) => {
             TrojanDialer::dial_with_resolver(cfg, target_addr, timeout, None, resolver)
+                .await
+                .map_err(ProbeError::Io)?
+        }
+        ResolvedOutbound::Shadowsocks(cfg) => {
+            ShadowsocksDialer::dial_with_resolver(cfg, target_addr, timeout, resolver)
+                .await
+                .map_err(ProbeError::Io)?
+        }
+        ResolvedOutbound::Vless(cfg) => {
+            VlessDialer::dial_with_resolver(cfg, target_addr, timeout, None, resolver)
                 .await
                 .map_err(ProbeError::Io)?
         }

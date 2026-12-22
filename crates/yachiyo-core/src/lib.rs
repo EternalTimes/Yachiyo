@@ -13,12 +13,16 @@ pub mod forward;
 pub mod group;
 pub mod http_outbound;
 pub mod outbound;
+pub mod pq;
 pub mod resolver;
 pub mod rule;
+pub mod shadowsocks;
 pub mod socks5_outbound;
 pub mod tls;
+pub mod transport_ws;
 pub mod trojan;
 pub mod udp;
+pub mod vless;
 
 pub use address::{AddressParseError, TargetAddr, TargetHost};
 pub use config::{CURRENT_SCHEMA_VERSION, Config, ConfigError, is_loopback_socket_addr};
@@ -41,14 +45,20 @@ pub use group::{
 };
 pub use http_outbound::{HttpAuth, HttpDialer, HttpOutboundConfig, encode_base64};
 pub use outbound::{DirectDialer, dial_direct, dial_direct_with_resolver};
+pub use pq::X25519MLKEM768;
 pub use resolver::{
     DEFAULT_DNS_CACHE_SIZE, DEFAULT_DNS_MAX_TTL, DEFAULT_DNS_NEGATIVE_TTL, DEFAULT_DNS_TIMEOUT,
     DnsConfig, DnsConfigError, DnsStatsSnapshot, DnsUpstream, MAX_DNS_MESSAGE_BYTES, RecordType,
     ResolvePurpose, Resolver, build_dns_query,
 };
 pub use rule::{IpCidr, Policy, PortRange, Rule, RuleError, RuleEvalContext, RuleMatch, RuleSet};
+pub use shadowsocks::{
+    ShadowsocksCipher, ShadowsocksDialer, ShadowsocksOutboundConfig, ShadowsocksStream,
+    ShadowsocksUdpSession, decode_shadowsocks_udp_packet, encode_shadowsocks_udp_packet,
+};
 pub use socks5_outbound::{Socks5Auth, Socks5Dialer, Socks5OutboundConfig, Socks5UdpAssociation};
 pub use tls::{build_tls_client_config_with_options, modern_crypto_provider};
+pub use transport_ws::{WsStream, WsTransportConfig, compute_websocket_accept};
 pub use trojan::{
     SkipServerVerification, TROJAN_CMD_CONNECT, TROJAN_CMD_UDP_ASSOCIATE, TrojanDialer,
     TrojanOutboundConfig, build_tls_client_config, build_tls_client_config_with_ca,
@@ -60,4 +70,8 @@ pub use udp::{
     Socks5UdpPacket, UdpCodecError, decode_socks5_udp_packet, decode_wire_target,
     encode_socks5_udp_packet, encode_trojan_udp_packet, encode_wire_target, read_trojan_udp_packet,
     read_wire_target, resolve_udp_target, resolve_udp_target_with_resolver,
+};
+pub use vless::{
+    VLESS_CMD_TCP, VLESS_CMD_UDP, VLESS_VERSION, VlessDialer, VlessOutboundConfig, VlessStream,
+    VlessUuid, encode_vless_request_header, encode_vless_udp_packet, read_vless_udp_packet,
 };

@@ -14,16 +14,29 @@ use std::sync::Arc;
 use rustls::SupportedCipherSuite;
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::ring::cipher_suite as ring_suites;
+use rustls::crypto::ring::kx_group as ring_kx;
 use rustls::pki_types::CertificateDer;
 
+use crate::pq;
 use crate::trojan::SkipServerVerification;
 
-/// Builds a hardened `rustls::crypto::CryptoProvider` containing only modern AEAD cipher suites.
+/// Builds a hardened `rustls::crypto::CryptoProvider` containing only modern AEAD cipher suites
+/// and prioritizing pure-Rust post-quantum hybrid key exchange (`X25519MLKEM768`).
 ///
 /// - When `allow_tls12` is `false` (default): only TLS 1.3 AEAD suites are enabled.
 /// - When `allow_tls12` is `true`: modern ECDHE + AEAD TLS 1.2 suites are also enabled.
 pub fn modern_crypto_provider(allow_tls12: bool) -> Arc<CryptoProvider> {
+    // Per ADR-003 (pure AGPL-3.0-only without OpenSSL/aws-lc-sys linking exceptions),
+    // we intentionally build on `ring` (`Apache-2.0 AND ISC`) and augment it with our
+    // pure-Rust `X25519MLKEM768` post-quantum key exchange group.
+    #[allow(deprecated)]
     let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = vec![
+        pq::X25519MLKEM768,
+        ring_kx::X25519,
+        ring_kx::SECP256R1,
+        ring_kx::SECP384R1,
+    ];
     let mut suites: Vec<SupportedCipherSuite> = vec![
         ring_suites::TLS13_AES_256_GCM_SHA384,
         ring_suites::TLS13_AES_128_GCM_SHA256,
@@ -101,6 +114,8 @@ mod tests {
     #[test]
     fn test_default_provider_enables_only_tls13_aead_suites() {
         let p = modern_crypto_provider(false);
+        assert_eq!(p.kx_groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
+        assert_eq!(p.kx_groups[1].name(), rustls::NamedGroup::X25519);
         assert_eq!(p.cipher_suites.len(), 3);
         for suite in &p.cipher_suites {
             assert_eq!(

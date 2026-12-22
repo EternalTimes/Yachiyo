@@ -354,7 +354,7 @@ pub fn binary_exists() -> bool {
     false
 }
 
-fn find_yachiyo_binary() -> Result<String, String> {
+pub fn find_yachiyo_binary() -> Result<String, String> {
     let candidates = [
         "target/debug/yachiyo",
         "target/release/yachiyo",
