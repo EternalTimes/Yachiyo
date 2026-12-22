@@ -23,6 +23,10 @@ use crate::trojan::SkipServerVerification;
 /// - When `allow_tls12` is `false` (default): only TLS 1.3 AEAD suites are enabled.
 /// - When `allow_tls12` is `true`: modern ECDHE + AEAD TLS 1.2 suites are also enabled.
 pub fn modern_crypto_provider(allow_tls12: bool) -> Arc<CryptoProvider> {
+    // Per ADR-003 (pure AGPL-3.0-only without OpenSSL/aws-lc-sys linking exceptions),
+    // we intentionally build on `ring` (`Apache-2.0 AND ISC`) and augment it with our
+    // pure-Rust `X25519MLKEM768` post-quantum key exchange group.
+    #[allow(deprecated)]
     let mut provider = rustls::crypto::ring::default_provider();
     let mut suites: Vec<SupportedCipherSuite> = vec![
         ring_suites::TLS13_AES_256_GCM_SHA384,

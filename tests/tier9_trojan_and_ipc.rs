@@ -335,6 +335,7 @@ impl EphemeralPki {
         &self,
         versions: &[&'static rustls::SupportedProtocolVersion],
     ) -> TlsAcceptor {
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let cert_chain = vec![
             CertificateDer::from(self.leaf_cert_der.clone()),

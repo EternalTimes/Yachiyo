@@ -663,10 +663,13 @@ async fn test_dns_dot_and_doh_strict_tls_bootstrap_and_no_system_fallback() {
         CertificateDer::from(pki.ca_cert_der.clone()),
     ];
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pki.leaf_key_pkcs8_v1_der.clone()));
-    let srv_tls_cfg = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .unwrap();
+    let srv_tls_cfg =
+        rustls::ServerConfig::builder_with_provider(yachiyo_core::modern_crypto_provider(false))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(srv_tls_cfg));
 
     // Mock DoT Server
